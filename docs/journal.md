@@ -1,0 +1,58 @@
+# AXON Design Journal
+
+A running tutorial and design log for building AXON: an open-source Linux accelerator development and experimentation framework.
+
+## 2026-11-30 — Project kickoff
+
+**Goal:** Build a virtual PCIe accelerator, Linux kernel driver, and C/C++ SDK on macOS Apple Silicon, with a teaching-first, incremental cadence.
+
+**Environment facts (observed):**
+- Host: macOS 27, arm64, 10 cores, 24 GB RAM, ~206 GB free, Homebrew present.
+- Existing assets: `~/vlsi_dma_project` (AXI-Lite DMA RTL + C++ driver model), `~/open-gpu-kernel-modules` (NVIDIA reference), `~/Downloads/ubuntu-26.04.1-desktop-arm64.iso`.
+- Missing on host: `qemu-system-aarch64` (no QEMU installed), no Linux VM.
+
+**Key decision:** Linux kernel modules cannot be loaded on macOS/Docker-Desktop kernels. AXON will run in a **full-system QEMU aarch64 VM** with HVF acceleration. The custom PCIe device is compiled into QEMU; the driver runs inside the guest.
+
+**Architecture direction:** reusable accelerator framework (spec + driver + SDK + virtual device + bench), not just a one-off DMA demo. First end-to-end op is **VADD** to prove DMA+compute+IRQ, not just copy.
+
+## Phase 0 — Environment
+
+### 0.1 Host dependencies
+
+We need QEMU build dependencies on macOS:
+- `meson`/`ninja`: QEMU's build system (Meson generates Ninja build files).
+- `glib`, `pixman`, `pkg-config`: QEMU runtime/libs dependencies.
+- `cdrtools`: provides `mkisofs` for creating the NoCloud seed ISO (cloud-init data). macOS `hdiutil makehybrid` is a fallback.
+- `wget`: reliable large download for cloud image.
+
+Command: `brew install meson ninja glib pixman pkg-config cdrtools wget`
+
+### 0.2 QEMU build
+
+**Why build QEMU from source?** AXON adds a custom PCIe device (`hw/misc/axon-pci.c`) compiled into QEMU. Stock Homebrew QEMU can't load our device; we need the source tree to add it and rebuild.
+
+**Target:** `aarch64-softmmu` only (guest architecture). We enable `hvf` (Apple Hypervisor.framework) so ARM64 guest code runs near-natively on Apple Silicon; this is what makes kernel-dev iteration fast.
+
+**Gotcha (macOS 27 SDK):** `hw/display/apple-gfx.m` uses ParavirtualizedGraphics APIs obsoleted in macOS 27, causing 18 compile errors. Not needed for headless PCIe work, so we reconfigured with `--disable-pvg --disable-gtk --disable-sdl --disable-vnc --disable-cocoa`.
+
+**Result:** `build/qemu-system-aarch64-unsigned` (arm64 Mach-O). We use the build-tree binary directly; no `make install` required.
+
+### 0.3 Guest image + cloud-init
+
+**Image:** Ubuntu 26.04 server cloudimg arm64 (qcow2, 900M), converted/resized to a 40G qcow2. QCOW2 is copy-on-write: the base image stays untouched, writes go to our overlay.
+
+**Boot firmware:** `aarch64` `virt` machine boots via UEFI (`edk2-aarch64-code.fd` from QEMU pc-bios) with a writable VARS pflash.
+
+**cloud-init (NoCloud):** We attach a small ISO labeled `cidata` containing `user-data` and `meta-data`. On first boot cloud-init reads it to create user `axon`, install kernel headers/build tools, and authorize our SSH key. This makes the VM reproducible: delete `axon.qcow2` + rerun and you get the same environment.
+
+**Networking:** QEMU user-mode networking + `hostfwd tcp:127.0.0.1:2222-:22` lets us `ssh -p 2222 axon@localhost` without bridging/tap privileges.
+
+**Run script:** `vm/run-vm.sh` — `-machine virt,gic-version=3 -accel hvf -cpu host -smp 4 -m 6G -nographic`.
+
+### 0.4 Boot gotchas
+
+- **HVF denied:** macOS requires the `com.apple.security.hypervisor` entitlement on the QEMU binary. Fixed with `codesign --force --sign - --entitlements hvf.entitlements qemu-system-aarch64-unsigned`.
+- **slirp missing:** our minimal configure omitted `--enable-slirp`, so user-mode networking was unavailable. Installed `libslirp`, reconfigured with `--enable-slirp`, rebuilt, re-signed.
+- **SSH key:** host had no `~/.ssh/id_*`; generated `~/.ssh/id_ed25519_axon` and injected via cloud-init.
+
+First boot reached SSH, but cloud-init package install may still be in progress (gcc/make not yet present on first check).
