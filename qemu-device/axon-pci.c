@@ -34,8 +34,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(AxonState, AXON_PCI)
 #define REG_COMPLETION  0x040
 #define REG_ERR_DETAIL  0x044
 
+#define REG_SQ_BASE_LO  0x080
+#define REG_SQ_BASE_HI  0x084
+#define REG_SQ_SIZE     0x088
+#define REG_SQ_TAIL     0x08C
+#define REG_CQ_BASE_LO  0x090
+#define REG_CQ_BASE_HI  0x094
+#define REG_CQ_SIZE     0x098
+#define REG_CQ_HEAD     0x09C
+#define REG_QUEUE_CTRL  0x0A0
+
 #define AXON_MAGIC   0x41584F4E /* "AXON" */
-#define AXON_VERSION 0x00000100 /* v0.1.0 */
+#define AXON_VERSION 0x00000200 /* v0.2.0 adds rings */
 
 #define AXON_CAP_COPY      (1u << 0)
 #define AXON_CAP_VADD      (1u << 1)
@@ -62,6 +72,23 @@ OBJECT_DECLARE_SIMPLE_TYPE(AxonState, AXON_PCI)
 
 #define AXON_MAX_LEN   4096u
 
+typedef struct AxonSQE {
+    uint32_t opcode;
+    uint32_t flags;
+    uint32_t len;
+    uint32_t tag;
+    uint64_t src_a;
+    uint64_t src_b;
+    uint64_t dst;
+} AxonSQE;
+
+typedef struct AxonCQE {
+    uint32_t tag;
+    uint32_t status;
+    uint32_t completion;
+    uint32_t err_detail;
+} AxonCQE;
+
 struct AxonState {
     PCIDevice pdev;
     MemoryRegion mmio;
@@ -81,6 +108,10 @@ struct AxonState {
     uint32_t dims;
     uint32_t completion;
     uint32_t err_detail;
+
+    uint32_t sq_base_lo, sq_base_hi, sq_size, sq_tail, sq_head;
+    uint32_t cq_base_lo, cq_base_hi, cq_size, cq_head, cq_tail;
+    uint32_t queue_ctrl;
 };
 
 static uint64_t axon_make_addr(uint32_t lo, uint32_t hi)
@@ -148,6 +179,75 @@ static void axon_exec_vadd(AxonState *s)
     }
     pci_dma_write(&s->pdev, dst, out, bytes);
     axon_cmd_finish(s, true, 0);
+}
+
+static void axon_exec_vadd_params(AxonState *s, uint64_t src_a, uint64_t src_b, uint64_t dst, uint32_t len, uint32_t *err)
+{
+    uint32_t i;
+    g_autofree int32_t *a = NULL;
+    g_autofree int32_t *b = NULL;
+    g_autofree int32_t *out = NULL;
+    size_t bytes;
+
+    if (len == 0 || len > AXON_MAX_LEN) { *err = 1; return; }
+    bytes = (size_t)len * sizeof(int32_t);
+    a = g_new(int32_t, len);
+    b = g_new(int32_t, len);
+    out = g_new(int32_t, len);
+    pci_dma_read(&s->pdev, src_a, a, bytes);
+    pci_dma_read(&s->pdev, src_b, b, bytes);
+    for (i = 0; i < len; i++)
+        out[i] = a[i] + b[i];
+    pci_dma_write(&s->pdev, dst, out, bytes);
+    *err = 0;
+}
+
+static void axon_ring_push_cqe(AxonState *s, uint32_t tag, uint32_t ok, uint32_t err_detail)
+{
+    AxonCQE cqe = {0};
+    uint64_t base;
+    uint32_t slot;
+
+    if (!s->cq_size)
+        return;
+    base = axon_make_addr(s->cq_base_lo, s->cq_base_hi);
+    slot = s->cq_tail % s->cq_size;
+    cqe.tag = tag;
+    cqe.status = ok ? 0 : 1;
+    cqe.completion = s->completion;
+    cqe.err_detail = err_detail;
+    pci_dma_write(&s->pdev, base + (uint64_t)slot * sizeof(cqe), &cqe, sizeof(cqe));
+    s->cq_tail = (s->cq_tail + 1) % s->cq_size;
+}
+
+static void axon_process_ring(AxonState *s)
+{
+    uint64_t sq_base;
+    if (!(s->queue_ctrl & 1u) || !s->sq_size || !s->cq_size)
+        return;
+    sq_base = axon_make_addr(s->sq_base_lo, s->sq_base_hi);
+    while (s->sq_head != s->sq_tail) {
+        AxonSQE sqe = {0};
+        uint32_t slot = s->sq_head % s->sq_size;
+        uint32_t err = 2;
+        bool ok = false;
+        pci_dma_read(&s->pdev, sq_base + (uint64_t)slot * sizeof(sqe), &sqe, sizeof(sqe));
+        s->sq_head = (s->sq_head + 1) % s->sq_size;
+        if (sqe.opcode == AXON_OP_VADD) {
+            axon_exec_vadd_params(s, sqe.src_a, sqe.src_b, sqe.dst, sqe.len, &err);
+            ok = (err == 0);
+        } else {
+            err = 2;
+            ok = false;
+        }
+        s->status &= ~AXON_STATUS_BUSY;
+        s->status |= AXON_STATUS_DONE;
+        if (!ok) s->status |= AXON_STATUS_ERR; else s->status &= ~AXON_STATUS_ERR;
+        s->completion++;
+        axon_ring_push_cqe(s, sqe.tag, ok, err);
+        if (s->cmd_ctrl & AXON_CMD_IRQ_ON_DONE)
+            axon_raise_irq(s, ok ? AXON_IRQ_DONE : AXON_IRQ_ERR);
+    }
 }
 
 static void axon_start_cmd(AxonState *s)
@@ -240,6 +340,15 @@ static uint64_t axon_mmio_read(void *opaque, hwaddr addr, unsigned size)
     case REG_ERR_DETAIL:
         val = s->err_detail;
         break;
+    case REG_SQ_BASE_LO: val = s->sq_base_lo; break;
+    case REG_SQ_BASE_HI: val = s->sq_base_hi; break;
+    case REG_SQ_SIZE: val = s->sq_size; break;
+    case REG_SQ_TAIL: val = s->sq_tail; break;
+    case REG_CQ_BASE_LO: val = s->cq_base_lo; break;
+    case REG_CQ_BASE_HI: val = s->cq_base_hi; break;
+    case REG_CQ_SIZE: val = s->cq_size; break;
+    case REG_CQ_HEAD: val = s->cq_head; break;
+    case REG_QUEUE_CTRL: val = s->queue_ctrl; break;
     default:
         qemu_log_mask(LOG_UNIMP,
                       "axon: unimplemented read at 0x%" HWADDR_PRIx "\n", addr);
@@ -304,6 +413,15 @@ static void axon_mmio_write(void *opaque, hwaddr addr, uint64_t val, unsigned si
     case REG_DIMS:
         s->dims = (uint32_t)val;
         break;
+    case REG_SQ_BASE_LO: s->sq_base_lo = val; break;
+    case REG_SQ_BASE_HI: s->sq_base_hi = val; break;
+    case REG_SQ_SIZE: s->sq_size = val; break;
+    case REG_SQ_TAIL: s->sq_tail = val; if (s->queue_ctrl & 1u) axon_process_ring(s); break;
+    case REG_CQ_BASE_LO: s->cq_base_lo = val; break;
+    case REG_CQ_BASE_HI: s->cq_base_hi = val; break;
+    case REG_CQ_SIZE: s->cq_size = val; break;
+    case REG_CQ_HEAD: s->cq_head = val; break;
+    case REG_QUEUE_CTRL: s->queue_ctrl = val; if (val & 2u) { s->sq_head=s->sq_tail=s->cq_head=s->cq_tail=0; s->queue_ctrl &= ~2u; } break;
     default:
         qemu_log_mask(LOG_UNIMP,
                       "axon: unimplemented write at 0x%" HWADDR_PRIx " val=0x%" PRIx64 "\n",
@@ -364,6 +482,9 @@ static void axon_pci_reset(DeviceState *dev)
     s->dims = 0;
     s->completion = 0;
     s->err_detail = 0;
+    s->sq_base_lo = s->sq_base_hi = s->sq_size = s->sq_tail = s->sq_head = 0;
+    s->cq_base_lo = s->cq_base_hi = s->cq_size = s->cq_head = s->cq_tail = 0;
+    s->queue_ctrl = 0;
 }
 
 static void axon_class_init(ObjectClass *klass, void *data)

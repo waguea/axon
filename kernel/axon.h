@@ -34,6 +34,16 @@
 #define AXON_REG_COMPLETION  0x040
 #define AXON_REG_ERR_DETAIL  0x044
 
+#define AXON_REG_SQ_BASE_LO  0x080
+#define AXON_REG_SQ_BASE_HI  0x084
+#define AXON_REG_SQ_SIZE     0x088
+#define AXON_REG_SQ_TAIL     0x08C
+#define AXON_REG_CQ_BASE_LO  0x090
+#define AXON_REG_CQ_BASE_HI  0x094
+#define AXON_REG_CQ_SIZE     0x098
+#define AXON_REG_CQ_HEAD     0x09C
+#define AXON_REG_QUEUE_CTRL  0x0A0
+
 #define AXON_MAGIC   0x41584F4E
 
 #define AXON_STATUS_BUSY BIT(0)
@@ -53,6 +63,24 @@
 #define AXON_OP_MATMUL 3
 
 #define AXON_MAX_LEN 4096
+#define AXON_RING_SIZE 64
+
+struct axon_sqe {
+	__u32 opcode;
+	__u32 flags;
+	__u32 len;
+	__u32 tag;
+	__u64 src_a;
+	__u64 src_b;
+	__u64 dst;
+} __packed;
+
+struct axon_cqe {
+	__u32 tag;
+	__u32 status;
+	__u32 completion;
+	__u32 err_detail;
+} __packed;
 
 struct axon_dev {
 	struct pci_dev *pdev;
@@ -68,6 +96,14 @@ struct axon_dev {
 	struct cdev cdev;
 	struct device *chrdev;
 	dev_t devt;
+
+	struct axon_sqe *sq;
+	struct axon_cqe *cq;
+	dma_addr_t sq_dma;
+	dma_addr_t cq_dma;
+	u32 sq_tail;
+	u32 cq_head;
+	bool ring_enabled;
 };
 
 static inline u32 axon_read32(struct axon_dev *adev, u32 off)

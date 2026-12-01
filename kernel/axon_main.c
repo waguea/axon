@@ -21,7 +21,7 @@
 #include "axon.h"
 
 static dev_t axon_devt;
-static DEFINE_IDA(axon_ida);
+static DEFINE_IDA(axon_minor_ida);
 static struct class *axon_class;
 static DEFINE_MUTEX(axon_global_lock); /* protects class/devt init */
 
@@ -45,6 +45,116 @@ static irqreturn_t axon_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static int axon_ring_init(struct axon_dev *adev)
+{
+	struct pci_dev *pdev = adev->pdev;
+
+	adev->sq = dma_alloc_coherent(&pdev->dev, sizeof(*adev->sq) * AXON_RING_SIZE,
+				      &adev->sq_dma, GFP_KERNEL);
+	adev->cq = dma_alloc_coherent(&pdev->dev, sizeof(*adev->cq) * AXON_RING_SIZE,
+				      &adev->cq_dma, GFP_KERNEL);
+	if (!adev->sq || !adev->cq)
+		return -ENOMEM;
+	memset(adev->sq, 0, sizeof(*adev->sq) * AXON_RING_SIZE);
+	memset(adev->cq, 0, sizeof(*adev->cq) * AXON_RING_SIZE);
+	adev->sq_tail = 0;
+	adev->cq_head = 0;
+
+	axon_write32(adev, AXON_REG_SQ_BASE_LO, lower_32_bits(adev->sq_dma));
+	axon_write32(adev, AXON_REG_SQ_BASE_HI, upper_32_bits(adev->sq_dma));
+	axon_write32(adev, AXON_REG_SQ_SIZE, AXON_RING_SIZE);
+	axon_write32(adev, AXON_REG_SQ_TAIL, 0);
+	axon_write32(adev, AXON_REG_CQ_BASE_LO, lower_32_bits(adev->cq_dma));
+	axon_write32(adev, AXON_REG_CQ_BASE_HI, upper_32_bits(adev->cq_dma));
+	axon_write32(adev, AXON_REG_CQ_SIZE, AXON_RING_SIZE);
+	axon_write32(adev, AXON_REG_CQ_HEAD, 0);
+	axon_write32(adev, AXON_REG_QUEUE_CTRL, 1u);
+	adev->ring_enabled = true;
+	dev_info(&pdev->dev, "AXON rings enabled sq=%pad cq=%pad\n", &adev->sq_dma, &adev->cq_dma);
+	return 0;
+}
+
+static void axon_ring_cleanup(struct axon_dev *adev)
+{
+	struct pci_dev *pdev = adev->pdev;
+	if (adev->ring_enabled) {
+		axon_write32(adev, AXON_REG_QUEUE_CTRL, 0);
+		adev->ring_enabled = false;
+	}
+	if (adev->sq)
+		dma_free_coherent(&pdev->dev, sizeof(*adev->sq) * AXON_RING_SIZE, adev->sq, adev->sq_dma);
+	if (adev->cq)
+		dma_free_coherent(&pdev->dev, sizeof(*adev->cq) * AXON_RING_SIZE, adev->cq, adev->cq_dma);
+	adev->sq = NULL;
+	adev->cq = NULL;
+}
+
+static int axon_submit_vadd_ring(struct axon_dev *adev, const s32 *src_a, const s32 *src_b,
+				 s32 *dst, u32 len)
+{
+	struct pci_dev *pdev = adev->pdev;
+	dma_addr_t src_a_dma = 0, src_b_dma = 0, dst_dma = 0;
+	s32 *k_src_a = NULL, *k_src_b = NULL, *k_dst = NULL;
+	size_t bytes = len * sizeof(s32);
+	struct axon_sqe *sqe;
+	struct axon_cqe *cqe;
+	u32 slot, tag;
+	long wait_ret;
+	int ret = 0;
+
+	k_src_a = dma_alloc_coherent(&pdev->dev, bytes, &src_a_dma, GFP_KERNEL);
+	k_src_b = dma_alloc_coherent(&pdev->dev, bytes, &src_b_dma, GFP_KERNEL);
+	k_dst   = dma_alloc_coherent(&pdev->dev, bytes, &dst_dma, GFP_KERNEL);
+	if (!k_src_a || !k_src_b || !k_dst) { ret = -ENOMEM; goto out; }
+	memcpy(k_src_a, src_a, bytes);
+	memcpy(k_src_b, src_b, bytes);
+	memset(k_dst, 0, bytes);
+
+	mutex_lock(&adev->cmd_lock);
+	slot = adev->sq_tail % AXON_RING_SIZE;
+	tag = adev->sq_tail + 1;
+	sqe = &adev->sq[slot];
+	sqe->opcode = AXON_OP_VADD;
+	sqe->flags = 0;
+	sqe->len = len;
+	sqe->tag = tag;
+	sqe->src_a = src_a_dma;
+	sqe->src_b = src_b_dma;
+	sqe->dst = dst_dma;
+	adev->cmd_done = false;
+	adev->cmd_err = false;
+	axon_write32(adev, AXON_REG_CMD_CTRL, AXON_CMD_IRQ_ON_DONE);
+	wmb();
+	adev->sq_tail = (adev->sq_tail + 1) % AXON_RING_SIZE;
+	axon_write32(adev, AXON_REG_SQ_TAIL, adev->sq_tail); /* doorbell */
+
+	wait_ret = wait_event_interruptible_timeout(adev->wq,
+						    adev->cmd_done || adev->cmd_err,
+						    msecs_to_jiffies(1000));
+	if (wait_ret < 0) { ret = (int)wait_ret; mutex_unlock(&adev->cmd_lock); goto out; }
+	cqe = &adev->cq[adev->cq_head % AXON_RING_SIZE];
+	if (wait_ret == 0) {
+		dev_err(&pdev->dev, "ring timeout tag=%u sq_tail=%u cq_head=%u cqe.tag=%u cqe.status=%u irq=%u\n",
+			tag, adev->sq_tail, adev->cq_head, cqe->tag, cqe->status, adev->irq_count);
+		ret = -ETIMEDOUT; mutex_unlock(&adev->cmd_lock); goto out;
+	}
+	if (cqe->tag != tag || cqe->status != 0) {
+		dev_err(&pdev->dev, "ring cqe bad tag=%u got=%u status=%u\n", tag, cqe->tag, cqe->status);
+		ret = -EIO;
+		mutex_unlock(&adev->cmd_lock);
+		goto out;
+	}
+	adev->cq_head = (adev->cq_head + 1) % AXON_RING_SIZE;
+	axon_write32(adev, AXON_REG_CQ_HEAD, adev->cq_head);
+	mutex_unlock(&adev->cmd_lock);
+	memcpy(dst, k_dst, bytes);
+out:
+	if (k_src_a) dma_free_coherent(&pdev->dev, bytes, k_src_a, src_a_dma);
+	if (k_src_b) dma_free_coherent(&pdev->dev, bytes, k_src_b, src_b_dma);
+	if (k_dst) dma_free_coherent(&pdev->dev, bytes, k_dst, dst_dma);
+	return ret;
+}
+
 int axon_submit_vadd(struct axon_dev *adev, const s32 *src_a, const s32 *src_b,
 		     s32 *dst, u32 len)
 {
@@ -58,6 +168,8 @@ int axon_submit_vadd(struct axon_dev *adev, const s32 *src_a, const s32 *src_b,
 
 	if (len == 0 || len > AXON_MAX_LEN)
 		return -EINVAL;
+	if (adev->ring_enabled)
+		return axon_submit_vadd_ring(adev, src_a, src_b, dst, len);
 
 	k_src_a = dma_alloc_coherent(&pdev->dev, bytes, &src_a_dma, GFP_KERNEL);
 	k_src_b = dma_alloc_coherent(&pdev->dev, bytes, &src_b_dma, GFP_KERNEL);
@@ -220,7 +332,7 @@ int axon_chrdev_init(struct axon_dev *adev)
 	}
 	mutex_unlock(&axon_global_lock);
 
-	minor = ida_alloc_max(&axon_ida, 7, GFP_KERNEL);
+	minor = ida_alloc_max(&axon_minor_ida, 7, GFP_KERNEL);
 	if (minor < 0)
 		return minor;
 	adev->devt = MKDEV(MAJOR(axon_devt), minor);
@@ -228,7 +340,7 @@ int axon_chrdev_init(struct axon_dev *adev)
 	adev->cdev.owner = THIS_MODULE;
 	ret = cdev_add(&adev->cdev, adev->devt, 1);
 	if (ret) {
-		ida_free(&axon_ida, minor);
+		ida_free(&axon_minor_ida, minor);
 		return ret;
 	}
 	adev->chrdev = device_create(axon_class, &adev->pdev->dev, adev->devt, NULL,
@@ -237,7 +349,7 @@ int axon_chrdev_init(struct axon_dev *adev)
 		ret = PTR_ERR(adev->chrdev);
 		adev->chrdev = NULL;
 		cdev_del(&adev->cdev);
-		ida_free(&axon_ida, minor);
+		ida_free(&axon_minor_ida, minor);
 		return ret;
 	}
 	dev_info(&adev->pdev->dev, "created /dev/axon%d\n", minor);
@@ -249,7 +361,7 @@ void axon_chrdev_cleanup(struct axon_dev *adev)
 	if (adev->chrdev) {
 		device_destroy(axon_class, adev->devt);
 		cdev_del(&adev->cdev);
-		ida_free(&axon_ida, MINOR(adev->devt));
+		ida_free(&axon_minor_ida, MINOR(adev->devt));
 		adev->chrdev = NULL;
 	}
 }
@@ -344,13 +456,20 @@ static int axon_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = axon_setup_irqs(adev);
 	if (ret)
 		return ret;
+	ret = axon_ring_init(adev);
+	if (ret) {
+		axon_teardown_irqs(adev);
+		return ret;
+	}
 	ret = axon_run_selftests(adev);
 	if (ret) {
+		axon_ring_cleanup(adev);
 		axon_teardown_irqs(adev);
 		return ret;
 	}
 	ret = axon_chrdev_init(adev);
 	if (ret) {
+		axon_ring_cleanup(adev);
 		axon_teardown_irqs(adev);
 		return ret;
 	}
@@ -364,6 +483,7 @@ static void axon_remove(struct pci_dev *pdev)
 	struct axon_dev *adev = pci_get_drvdata(pdev);
 
 	axon_chrdev_cleanup(adev);
+	axon_ring_cleanup(adev);
 	if (adev && adev->irq)
 		axon_teardown_irqs(adev);
 	dev_info(&pdev->dev, "AXON remove\n");

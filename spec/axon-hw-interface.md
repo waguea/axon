@@ -104,3 +104,22 @@ Errors: device sets `STATUS.ERR`, `ERR_CODE`, `IRQ_STATUS.ERR`, halts command.
 ## 10. Extensibility Contract
 
 A third-party accelerator is "AXON-compatible" if it implements: PCI ID/probe contract or documented alternate ID, BAR0 register block above, command semantics for declared CAP bits, IRQ_STATUS RW1C behavior, and DMA addressing rules. Driver may bind by compatible ID table; SDK targets the ABI, not the device internals.
+
+## 11. Phase 2b Ring Interface (draft)
+
+### Queue registers (BAR0)
+| Off | Name | Access | Description |
+|---:|---|:---:|---|
+| 0x080 | `SQ_BASE_LO/HI` | RW | SQ base DMA address |
+| 0x088 | `SQ_SIZE` | RW | entries, power of two, max 256 |
+| 0x08C | `SQ_TAIL` | RW/W | producer index doorbell (driver writes) |
+| 0x090 | `CQ_BASE_LO/HI` | RW | CQ base DMA address |
+| 0x098 | `CQ_SIZE` | RW | entries |
+| 0x09C | `CQ_HEAD` | RW | consumer head (driver writes after consuming) |
+| 0x0A0 | `QUEUE_CTRL` | RW | bit0 ENABLE, bit1 RESET |
+
+### SQE (32 bytes)
+`opcode,u32; flags,u32; len,u32; tag,u32; src_a,u64; src_b,u64; dst,u64`
+
+### CQE (16 bytes)
+`tag,u32; status,u32; completion,u32; err_detail,u32` status: 0=OK.
