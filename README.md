@@ -1,7 +1,13 @@
 # AXON
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/waguea/axon/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
+[![Python](https://img.shields.io/badge/Python-%E2%89%A53.10-3776AB.svg)](https://www.python.org/)
+[![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
+[![Checked with mypy](https://img.shields.io/badge/mypy-checked-blue.svg)](https://mypy-lang.org/)
+[![Built with Nix](https://img.shields.io/badge/Built_With-Nix-5277C3.svg)](https://nixos.org/)
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/)
 [![Docs](https://img.shields.io/badge/docs-spec%20%26%20journal-informational.svg)](spec/axon-hw-interface.md)
+[![FOSSi Chat](https://img.shields.io/badge/chat-FOSSi%20Chat-0DBD8B.svg)](https://fossi-chat.org)
 
 Host (dev): macOS (Apple Silicon) + patched QEMU (aarch64, HVF) · Guest: Linux aarch64  
 Spec: [`spec/axon-hw-interface.md`](spec/axon-hw-interface.md) · Journal: [`docs/journal.md`](docs/journal.md)
