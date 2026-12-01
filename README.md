@@ -1,12 +1,13 @@
 # AXON
 
-License: Apache-2.0  
-Host (dev): macOS (Apple Silicon) + patched QEMU (aarch64, HVF)  
-Guest: Linux aarch64  
-Code style: keep changes minimal and consistent with repo (C/Kconfig/Makefiles, shell scripts)  
-Docs: [`spec/axon-hw-interface.md`](spec/axon-hw-interface.md), [`docs/journal.md`](docs/journal.md)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+Host (dev): macOS (Apple Silicon) + patched QEMU (aarch64, HVF) · Guest: Linux aarch64  
+Docs: [`spec/axon-hw-interface.md`](spec/axon-hw-interface.md) · [`docs/journal.md`](docs/journal.md)
 
 AXON is a teaching-first Linux accelerator framework for Apple Silicon hosts. It combines a virtual PCIe accelerator (custom QEMU device), a Linux kernel driver, a small C SDK, examples, and benchmarks—built to be understood end-to-end, from MMIO/DMA rings up through userspace.
+
+> Note: The badge/links style above is modeled after LibreLane; some items (Python tooling, Nix, Colab, CI badges) are not configured in this repo yet.
 
 ## What’s in this repo
 
