@@ -44,6 +44,24 @@ OBJECT_DECLARE_SIMPLE_TYPE(AxonState, AXON_PCI)
 #define AXON_CAP_MSI       (1u << 8)
 #define AXON_CAP_DMA64     (1u << 16)
 
+#define AXON_STATUS_BUSY   (1u << 0)
+#define AXON_STATUS_DONE   (1u << 1)
+#define AXON_STATUS_ERR    (1u << 2)
+
+#define AXON_CMD_START       (1u << 0)
+#define AXON_CMD_ABORT       (1u << 1)
+#define AXON_CMD_IRQ_ON_DONE (1u << 2)
+
+#define AXON_IRQ_DONE (1u << 0)
+#define AXON_IRQ_ERR  (1u << 1)
+
+#define AXON_OP_COPY   0u
+#define AXON_OP_VADD   1u
+#define AXON_OP_DOT    2u
+#define AXON_OP_MATMUL 3u
+
+#define AXON_MAX_LEN   4096u
+
 struct AxonState {
     PCIDevice pdev;
     MemoryRegion mmio;
@@ -64,6 +82,95 @@ struct AxonState {
     uint32_t completion;
     uint32_t err_detail;
 };
+
+static uint64_t axon_make_addr(uint32_t lo, uint32_t hi)
+{
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static void axon_raise_irq(AxonState *s, uint32_t bits)
+{
+    s->irq_status |= bits;
+    if (s->irq_status & s->irq_mask) {
+        if (msi_enabled(&s->pdev)) {
+            msi_notify(&s->pdev, 0);
+        } else {
+            pci_set_irq(&s->pdev, 1);
+        }
+    }
+}
+
+static void axon_cmd_finish(AxonState *s, bool ok, uint32_t err_detail)
+{
+    s->status &= ~AXON_STATUS_BUSY;
+    s->status |= AXON_STATUS_DONE;
+    if (!ok) {
+        s->status |= AXON_STATUS_ERR;
+        s->err_detail = err_detail;
+        if (s->cmd_ctrl & AXON_CMD_IRQ_ON_DONE) {
+            axon_raise_irq(s, AXON_IRQ_ERR);
+        }
+    } else {
+        s->err_detail = 0;
+        if (s->cmd_ctrl & AXON_CMD_IRQ_ON_DONE) {
+            axon_raise_irq(s, AXON_IRQ_DONE);
+        }
+    }
+    s->completion++;
+    s->cmd_ctrl &= ~AXON_CMD_START;
+}
+
+static void axon_exec_vadd(AxonState *s)
+{
+    uint64_t src_a = axon_make_addr(s->src_a_lo, s->src_a_hi);
+    uint64_t src_b = axon_make_addr(s->src_b_lo, s->src_b_hi);
+    uint64_t dst = axon_make_addr(s->dst_lo, s->dst_hi);
+    uint32_t i;
+    g_autofree int32_t *a = NULL;
+    g_autofree int32_t *b = NULL;
+    g_autofree int32_t *out = NULL;
+    size_t bytes;
+
+    if (s->len == 0 || s->len > AXON_MAX_LEN) {
+        axon_cmd_finish(s, false, 1);
+        return;
+    }
+
+    bytes = (size_t)s->len * sizeof(int32_t);
+    a = g_new(int32_t, s->len);
+    b = g_new(int32_t, s->len);
+    out = g_new(int32_t, s->len);
+
+    pci_dma_read(&s->pdev, src_a, a, bytes);
+    pci_dma_read(&s->pdev, src_b, b, bytes);
+    for (i = 0; i < s->len; i++) {
+        out[i] = a[i] + b[i];
+    }
+    pci_dma_write(&s->pdev, dst, out, bytes);
+    axon_cmd_finish(s, true, 0);
+}
+
+static void axon_start_cmd(AxonState *s)
+{
+    if (s->status & AXON_STATUS_BUSY) {
+        return;
+    }
+
+    s->status = AXON_STATUS_BUSY;
+    s->status &= ~(AXON_STATUS_DONE | AXON_STATUS_ERR);
+
+    switch (s->cmd_opcode) {
+    case AXON_OP_VADD:
+        axon_exec_vadd(s);
+        break;
+    case AXON_OP_COPY:
+    case AXON_OP_DOT:
+    case AXON_OP_MATMUL:
+    default:
+        axon_cmd_finish(s, false, 2); /* unsupported opcode in this phase */
+        break;
+    }
+}
 
 static uint64_t axon_mmio_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -156,7 +263,7 @@ static void axon_mmio_write(void *opaque, hwaddr addr, uint64_t val, unsigned si
 
     switch (addr) {
     case REG_IRQ_STATUS:
-        s->irq_status &= ~(uint32_t)val;
+        s->irq_status &= ~(uint32_t)val; /* RW1C */
         if (!s->irq_status && !msi_enabled(&s->pdev)) {
             pci_set_irq(&s->pdev, 0);
         }
@@ -169,6 +276,9 @@ static void axon_mmio_write(void *opaque, hwaddr addr, uint64_t val, unsigned si
         break;
     case REG_CMD_CTRL:
         s->cmd_ctrl = (uint32_t)val;
+        if (s->cmd_ctrl & AXON_CMD_START) {
+            axon_start_cmd(s);
+        }
         break;
     case REG_SRC_A_LO:
         s->src_a_lo = (uint32_t)val;
