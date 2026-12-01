@@ -1,0 +1,291 @@
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/log.h"
+#include "hw/pci/pci.h"
+#include "hw/pci/msi.h"
+#include "qom/object.h"
+
+#define TYPE_AXON_PCI "axon-pci"
+OBJECT_DECLARE_SIMPLE_TYPE(AxonState, AXON_PCI)
+
+#define AXON_VENDOR_ID 0x1AAD
+#define AXON_DEVICE_ID 0xA001
+#define AXON_REVISION  0x01
+#define AXON_CLASS_CODE 0x120000
+
+#define AXON_MMIO_SIZE 0x1000
+
+#define REG_ID          0x000
+#define REG_VERSION     0x004
+#define REG_CAP         0x008
+#define REG_STATUS      0x00C
+#define REG_IRQ_STATUS  0x010
+#define REG_IRQ_MASK    0x014
+#define REG_CMD_OPCODE  0x018
+#define REG_CMD_CTRL    0x01C
+#define REG_SRC_A_LO    0x020
+#define REG_SRC_A_HI    0x024
+#define REG_SRC_B_LO    0x028
+#define REG_SRC_B_HI    0x02C
+#define REG_DST_LO      0x030
+#define REG_DST_HI      0x034
+#define REG_LEN         0x038
+#define REG_DIMS        0x03C
+#define REG_COMPLETION  0x040
+#define REG_ERR_DETAIL  0x044
+
+#define AXON_MAGIC   0x41584F4E /* "AXON" */
+#define AXON_VERSION 0x00000100 /* v0.1.0 */
+
+#define AXON_CAP_COPY      (1u << 0)
+#define AXON_CAP_VADD      (1u << 1)
+#define AXON_CAP_DOT       (1u << 2)
+#define AXON_CAP_MATMUL    (1u << 3)
+#define AXON_CAP_MSI       (1u << 8)
+#define AXON_CAP_DMA64     (1u << 16)
+
+struct AxonState {
+    PCIDevice pdev;
+    MemoryRegion mmio;
+
+    uint32_t status;
+    uint32_t irq_status;
+    uint32_t irq_mask;
+    uint32_t cmd_opcode;
+    uint32_t cmd_ctrl;
+    uint32_t src_a_lo;
+    uint32_t src_a_hi;
+    uint32_t src_b_lo;
+    uint32_t src_b_hi;
+    uint32_t dst_lo;
+    uint32_t dst_hi;
+    uint32_t len;
+    uint32_t dims;
+    uint32_t completion;
+    uint32_t err_detail;
+};
+
+static uint64_t axon_mmio_read(void *opaque, hwaddr addr, unsigned size)
+{
+    AxonState *s = opaque;
+    uint64_t val = 0;
+
+    if (size != 4) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "axon: invalid read size %u at 0x%" HWADDR_PRIx "\n",
+                      size, addr);
+        return ~0ULL;
+    }
+
+    switch (addr) {
+    case REG_ID:
+        val = AXON_MAGIC;
+        break;
+    case REG_VERSION:
+        val = AXON_VERSION;
+        break;
+    case REG_CAP:
+        val = AXON_CAP_COPY | AXON_CAP_VADD | AXON_CAP_DOT | AXON_CAP_MATMUL |
+              AXON_CAP_MSI | AXON_CAP_DMA64;
+        break;
+    case REG_STATUS:
+        val = s->status;
+        break;
+    case REG_IRQ_STATUS:
+        val = s->irq_status;
+        break;
+    case REG_IRQ_MASK:
+        val = s->irq_mask;
+        break;
+    case REG_CMD_OPCODE:
+        val = s->cmd_opcode;
+        break;
+    case REG_CMD_CTRL:
+        val = s->cmd_ctrl;
+        break;
+    case REG_SRC_A_LO:
+        val = s->src_a_lo;
+        break;
+    case REG_SRC_A_HI:
+        val = s->src_a_hi;
+        break;
+    case REG_SRC_B_LO:
+        val = s->src_b_lo;
+        break;
+    case REG_SRC_B_HI:
+        val = s->src_b_hi;
+        break;
+    case REG_DST_LO:
+        val = s->dst_lo;
+        break;
+    case REG_DST_HI:
+        val = s->dst_hi;
+        break;
+    case REG_LEN:
+        val = s->len;
+        break;
+    case REG_DIMS:
+        val = s->dims;
+        break;
+    case REG_COMPLETION:
+        val = s->completion;
+        break;
+    case REG_ERR_DETAIL:
+        val = s->err_detail;
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP,
+                      "axon: unimplemented read at 0x%" HWADDR_PRIx "\n", addr);
+        val = 0;
+        break;
+    }
+
+    return val;
+}
+
+static void axon_mmio_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    AxonState *s = opaque;
+
+    if (size != 4) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "axon: invalid write size %u at 0x%" HWADDR_PRIx "\n",
+                      size, addr);
+        return;
+    }
+
+    switch (addr) {
+    case REG_IRQ_STATUS:
+        s->irq_status &= ~(uint32_t)val;
+        if (!s->irq_status && !msi_enabled(&s->pdev)) {
+            pci_set_irq(&s->pdev, 0);
+        }
+        break;
+    case REG_IRQ_MASK:
+        s->irq_mask = (uint32_t)val;
+        break;
+    case REG_CMD_OPCODE:
+        s->cmd_opcode = (uint32_t)val;
+        break;
+    case REG_CMD_CTRL:
+        s->cmd_ctrl = (uint32_t)val;
+        break;
+    case REG_SRC_A_LO:
+        s->src_a_lo = (uint32_t)val;
+        break;
+    case REG_SRC_A_HI:
+        s->src_a_hi = (uint32_t)val;
+        break;
+    case REG_SRC_B_LO:
+        s->src_b_lo = (uint32_t)val;
+        break;
+    case REG_SRC_B_HI:
+        s->src_b_hi = (uint32_t)val;
+        break;
+    case REG_DST_LO:
+        s->dst_lo = (uint32_t)val;
+        break;
+    case REG_DST_HI:
+        s->dst_hi = (uint32_t)val;
+        break;
+    case REG_LEN:
+        s->len = (uint32_t)val;
+        break;
+    case REG_DIMS:
+        s->dims = (uint32_t)val;
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP,
+                      "axon: unimplemented write at 0x%" HWADDR_PRIx " val=0x%" PRIx64 "\n",
+                      addr, val);
+        break;
+    }
+}
+
+static const MemoryRegionOps axon_mmio_ops = {
+    .read = axon_mmio_read,
+    .write = axon_mmio_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+    .impl = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+static void axon_pci_realize(PCIDevice *pdev, Error **errp)
+{
+    AxonState *s = AXON_PCI(pdev);
+
+    pdev->config[PCI_INTERRUPT_PIN] = 1;
+
+    if (msi_init(pdev, 0, 1, true, false, errp)) {
+        return;
+    }
+
+    memory_region_init_io(&s->mmio, OBJECT(s), &axon_mmio_ops, s,
+                          "axon-mmio", AXON_MMIO_SIZE);
+    pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
+}
+
+static void axon_pci_exit(PCIDevice *pdev)
+{
+    msi_uninit(pdev);
+}
+
+static void axon_pci_reset(DeviceState *dev)
+{
+    AxonState *s = AXON_PCI(dev);
+    s->status = 0;
+    s->irq_status = 0;
+    s->irq_mask = 0;
+    s->cmd_opcode = 0;
+    s->cmd_ctrl = 0;
+    s->src_a_lo = 0;
+    s->src_a_hi = 0;
+    s->src_b_lo = 0;
+    s->src_b_hi = 0;
+    s->dst_lo = 0;
+    s->dst_hi = 0;
+    s->len = 0;
+    s->dims = 0;
+    s->completion = 0;
+    s->err_detail = 0;
+}
+
+static void axon_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+
+    k->realize = axon_pci_realize;
+    k->exit = axon_pci_exit;
+    k->vendor_id = AXON_VENDOR_ID;
+    k->device_id = AXON_DEVICE_ID;
+    k->revision = AXON_REVISION;
+    k->class_id = PCI_CLASS_OTHERS;
+    dc->desc = "AXON educational accelerator";
+    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
+    device_class_set_legacy_reset(dc, axon_pci_reset);
+}
+
+static const TypeInfo axon_pci_info = {
+    .name = TYPE_AXON_PCI,
+    .parent = TYPE_PCI_DEVICE,
+    .instance_size = sizeof(AxonState),
+    .class_init = axon_class_init,
+    .interfaces = (InterfaceInfo[]) {
+        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+        { },
+    },
+};
+
+static void axon_pci_register_types(void)
+{
+    type_register_static(&axon_pci_info);
+}
+
+type_init(axon_pci_register_types)
