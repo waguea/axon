@@ -1,13 +1,12 @@
 # AXON
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/waguea/axon/blob/main/LICENSE)
+[![Docs](https://img.shields.io/badge/docs-spec%20%26%20journal-informational.svg)](spec/axon-hw-interface.md)
 
 Host (dev): macOS (Apple Silicon) + patched QEMU (aarch64, HVF) · Guest: Linux aarch64  
-Docs: [`spec/axon-hw-interface.md`](spec/axon-hw-interface.md) · [`docs/journal.md`](docs/journal.md)
+Spec: [`spec/axon-hw-interface.md`](spec/axon-hw-interface.md) · Journal: [`docs/journal.md`](docs/journal.md)
 
 AXON is a teaching-first Linux accelerator framework for Apple Silicon hosts. It combines a virtual PCIe accelerator (custom QEMU device), a Linux kernel driver, a small C SDK, examples, and benchmarks—built to be understood end-to-end, from MMIO/DMA rings up through userspace.
-
-> Note: The badge/links style above is modeled after LibreLane; some items (Python tooling, Nix, Colab, CI badges) are not configured in this repo yet.
 
 ## What’s in this repo
 
@@ -112,6 +111,10 @@ Full end-to-end verification:
 ## Contributing
 
 Bug fixes and documentation improvements are welcome. Please open issues/PRs with clear repro steps and keep changes focused. Feature work should be discussed first so it stays aligned with the teaching-first goals of the project.
+
+## Community
+
+No public chat/community is configured yet. Issues and pull requests on GitHub are the best way to reach the maintainers.
 
 ## License
 
