@@ -3,8 +3,13 @@
 #define AXON_H
 
 #include <linux/pci.h>
+#include <linux/cdev.h>
+#include <linux/device.h>
+#include <linux/mutex.h>
 #include <linux/wait.h>
 #include <linux/io.h>
+
+#include "axon_uapi.h"
 
 #define AXON_DRV_NAME "axon"
 #define AXON_VENDOR_ID 0x1AAD
@@ -47,16 +52,22 @@
 #define AXON_OP_DOT    2
 #define AXON_OP_MATMUL 3
 
+#define AXON_MAX_LEN 4096
+
 struct axon_dev {
 	struct pci_dev *pdev;
 	void __iomem *bar0;
 	resource_size_t bar0_len;
 	int irq;
 	wait_queue_head_t wq;
+	struct mutex cmd_lock; /* serializes command submission (Phase 2) */
 	bool cmd_done;
 	bool cmd_err;
 	u32 last_irq_status;
 	u32 irq_count;
+	struct cdev cdev;
+	struct device *chrdev;
+	dev_t devt;
 };
 
 static inline u32 axon_read32(struct axon_dev *adev, u32 off)
@@ -68,5 +79,10 @@ static inline void axon_write32(struct axon_dev *adev, u32 off, u32 val)
 {
 	iowrite32(val, adev->bar0 + off);
 }
+
+int axon_chrdev_init(struct axon_dev *adev);
+void axon_chrdev_cleanup(struct axon_dev *adev);
+int axon_submit_vadd(struct axon_dev *adev, const s32 *src_a, const s32 *src_b,
+		     s32 *dst, u32 len);
 
 #endif /* AXON_H */
