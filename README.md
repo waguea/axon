@@ -132,10 +132,6 @@ elapsed_ms=5506 throughput_gelem_s=37.24
 
 Higher depth amortizes submit/wait overhead and completion latency via multiple outstanding commands (`SUBMIT`/`WAIT`/`KICK`).
 
-## Demo (optional)
-
-Record a short terminal session (e.g. `asciinema rec`) showing: `lspci -nn` (guest) → `insmod axon.ko` + `dmesg | tail` → `./examples/async_userspace /dev/axon0` → `./bench/axon_bench ...`. Embed as `docs/demo.gif` or a link once captured.
-
 ## Checks
 
 Host-side source/build checks:
