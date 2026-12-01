@@ -157,3 +157,31 @@ Added `AXON_IOCTL_EXEC` (generic opcode/len/dims submission) and `AXON_IOCTL_GET
 - Hardened driver completion handling: on a missed IRQ, check the CQE/COMPLETION counter before timing out; on true timeout, write ABORT, reset SQ/CQ via `QUEUE_CTRL`, and restart from head/tail 0. Error CQEs are consumed before returning `-EIO`.
 - Expanded host checks to compile the SDK/benchmark, syntax-check shell scripts, and validate the examples Makefile. The SDK selftest now covers COPY/VADD/DOT/MATMUL.
 - Verification: `host_check.sh` PASS, QEMU rebuild PASS, full E2E PASS (`AXON SDK OK version=0x00000300 caps=0x0001010f`, ops/VADD examples PASS, benchmark `len=1024 iterations=100` ~5.2-5.3 Gelem/s).
+
+## Phase 4.1 — Async UAPI + multi-outstanding driver path
+
+### 4.1.1 Device contract
+
+- Added `CQ_TAIL` (BAR0 `0x0A4`, RO), the device-written completion producer index. The driver now drains CQEs by comparing `CQ_HEAD` against `CQ_TAIL` instead of assuming one completion at a time.
+- Added `CAP.ASYNC` (bit 4) and bumped `VERSION` to `0x00000400`.
+
+### 4.1.2 UAPI and driver
+
+- Added `AXON_IOCTL_SUBMIT` (`0x04`), `AXON_IOCTL_WAIT` (`0x05`), and `AXON_IOCTL_KICK` (`0x06`).
+- `axon_submit_cmd` returns a tag and optionally defers the SQ doorbell (`AXON_SUBMIT_DEFER`); `axon_wait_cmd` supports `AXON_WAIT_NONBLOCK`, timeout, status, and error detail.
+- Replaced single-inflight `cmd_done`/`cmd_err` state with per-command contexts, a global in-flight list, per-open ownership, a CQ spinlock, and an async waitqueue.
+- IRQ and WAIT paths now drain every available CQE. Legacy VADD/EXEC are synchronous wrappers over the async core.
+- Added `axon_open`/`axon_release` per-file state. Release dispatches and reaps any deferred commands before freeing their DMA buffers, avoiding stale SQEs that point at freed memory.
+- Queue capacity is capped at `RING_SIZE - 1` tracked commands so the SQ cannot wrap back to the device's cached head and the CQ cannot overrun.
+
+### 4.1.3 Userspace and verification
+
+- SDK now exposes `axon_submit`, `axon_wait`, and `axon_kick`; the selftest submits a deferred VADD+COPY batch.
+- Added `examples/async_userspace.c`, which verifies nonblocking WAIT returns `EAGAIN` before KICK, then reaps a two-command deferred batch.
+- Benchmark now takes a pipeline depth argument and uses SUBMIT/WAIT/KICK; depth 8 exercises multi-outstanding submission.
+- Probe selftest now includes an ASYNC VADD+COPY batch: `AXON selftests VADD/COPY/DOT/MATMUL/ASYNC OK`.
+
+**Verification:** `host_check.sh` PASS, QEMU rebuild PASS, full E2E PASS.
+- `AXON SDK OK version=0x00000400 caps=0x0001011f`
+- `AXON async userspace OK tags=18,19`
+- Benchmark: `len=1024 iterations=100 depth=1` ~9.99 Gelem/s; `depth=8` ~37.24 Gelem/s.

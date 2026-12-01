@@ -1,6 +1,6 @@
-# AXON Hardware Interface Specification v0.1
+# AXON Hardware Interface Specification v0.4
 
-Status: draft, Phase 3. This is the reusable contract between the AXON Linux driver and any compatible accelerator implementation (QEMU reference device now; FPGA/other later).
+Status: draft, Phase 4.1. This is the reusable contract between the AXON Linux driver and any compatible accelerator implementation (QEMU reference device now; FPGA/other later).
 
 ## 1. PCI Identity
 
@@ -28,8 +28,8 @@ Offsets from BAR0 base:
 | Off | Name | Access | Reset | Description |
 |---:|---|:---:|---:|---|
 | 0x000 | `ID` | RO | `0x41584F4E` | Magic "AXON" |
-| 0x004 | `VERSION` | RO | `0x00000300` | major.minor.patch packed `MMmmpp` |
-| 0x008 | `CAP` | RO | impl | capability bits: bit0=COPY, bit1=VADD, bit2=DOT, bit3=MATMUL, bit8=MSI, bit16=64BIT_DMA; bit9=MSIX is reserved for a later phase |
+| 0x004 | `VERSION` | RO | `0x00000400` | major.minor.patch packed `MMmmpp` |
+| 0x008 | `CAP` | RO | impl | capability bits: bit0=COPY, bit1=VADD, bit2=DOT, bit3=MATMUL, bit4=ASYNC, bit8=MSI, bit16=64BIT_DMA; bit9=MSIX is reserved for a later phase |
 | 0x00C | `STATUS` | RO | 0 | bit0 BUSY, bit1 DONE sticky, bit2 ERR sticky, bits[15:8] ERR_CODE |
 | 0x010 | `IRQ_STATUS` | RW1C | 0 | bit0 DONE, bit1 ERR, bit2 QUEUE (reserved) |
 | 0x014 | `IRQ_MASK` | RW | 0 | same bits as IRQ_STATUS; 1=enabled |
@@ -52,6 +52,7 @@ Offsets from BAR0 base:
 | 0x098 | `CQ_SIZE` | RW | 0 | CQE count |
 | 0x09C | `CQ_HEAD` | RW | 0 | consumer head, written after consuming CQE |
 | 0x0A0 | `QUEUE_CTRL` | RW | 0 | bit0 ENABLE, bit1 RESET (self-clearing) |
+| 0x0A4 | `CQ_TAIL` | RO | 0 | device-written completion producer index |
 
 Reserved/undefined reads return 0; writes ignored unless specified.
 
@@ -84,6 +85,18 @@ All addresses are **guest physical / DMA addresses** as seen by the device throu
 
 Errors: device sets `STATUS.ERR`, `STATUS[15:8] = ERR_CODE`, `IRQ_STATUS.ERR`, halts command. Error codes: 1 = invalid length, 2 = invalid opcode, 3 = invalid MATMUL dimensions. Queue errors are reported in `CQE.err_detail` with `CQE.status=1`.
 
+### Ring / async execution
+
+The ring path is the primary Phase 4 path. The driver may keep multiple commands in flight, up to one less than `SQ_SIZE`.
+
+1. Driver fills an SQE and records its `tag` in a per-open tracking context.
+2. Driver publishes the SQE with a `dma_wmb`/`wmb` and advances `SQ_TAIL`; with deferred submission it batches multiple SQEs and rings `SQ_TAIL` once.
+3. Device consumes SQEs from `SQ_HEAD` through `SQ_TAIL`, executes them, writes one CQE per command, and advances `CQ_TAIL`.
+4. Device raises completion/error interrupts.
+5. Driver reads `CQ_TAIL`, consumes every available CQE, records status by tag, advances `CQ_HEAD`, and wakes waiters.
+
+The reference device executes the doorbell write synchronously, but the driver contract supports multiple outstanding commands and deferred doorbells.
+
 `CMD_CTRL.ABORT` is best-effort in the reference device: because commands execute synchronously in the MMIO/doorbell write path, ABORT clears BUSY/DONE/ERR, `ERR_CODE`, `ERR_DETAIL`, and pending `IRQ_STATUS` so software can recover. A driver that sees a timeout should also reset the queue with `QUEUE_CTRL.RESET` and restart from head/tail 0.
 
 ## 6. Interrupts
@@ -96,7 +109,7 @@ Errors: device sets `STATUS.ERR`, `STATUS[15:8] = ERR_CODE`, `IRQ_STATUS.ERR`, h
 
 - 64-bit DMA addresses supported (`CAP.64BIT_DMA`).
 - Device must not DMA outside programmed regions; driver must pass valid mapped addresses.
-- Device accesses are serialized per command in Phase 1; concurrent DMA engines in Phase 4.
+- Device accesses are serialized per command in the reference model; the ring/async driver contract supports multiple outstanding commands.
 
 ## 8. Reset / Lifecycle
 
@@ -110,10 +123,17 @@ Errors: device sets `STATUS.ERR`, `STATUS[15:8] = ERR_CODE`, `IRQ_STATUS.ERR`, h
 | ioctl | Struct | Description |
 |---|---|---|
 | `AXON_IOCTL_VADD` | `axon_vadd_cmd` | legacy two-input vector add, `len` outputs |
-| `AXON_IOCTL_EXEC` | `axon_exec_cmd` | generic COPY/VADD/DOT/MATMUL submission |
+| `AXON_IOCTL_EXEC` | `axon_exec_cmd` | synchronous generic COPY/VADD/DOT/MATMUL submission |
 | `AXON_IOCTL_GET_INFO` | `axon_info` | version, capability bits, max length, ring size |
+| `AXON_IOCTL_SUBMIT` | `axon_submit_cmd` | queue a command, return a tag; optional deferred doorbell |
+| `AXON_IOCTL_WAIT` | `axon_wait_cmd` | reap a tag, copy output, and report device status |
+| `AXON_IOCTL_KICK` | none | ring the SQ doorbell for deferred submissions |
 
 `axon_exec_cmd` carries user pointers and `len`/`dims`/`opcode`. Output element counts are `len` for COPY/VADD, 1 for DOT, and `M*N` for MATMUL. Kernel copies inputs to coherent DMA buffers and copies the output back; userspace never supplies device addresses. Future phases may add pinned-buffer and mmap zero-copy paths.
+
+Async `axon_submit_cmd` has the same buffer/opcode fields plus `tag` (output) and `flags` (`AXON_SUBMIT_DEFER`). `axon_wait_cmd` carries `tag`, `flags` (`AXON_WAIT_NONBLOCK`), `timeout_ms`, and outputs `status`/`err_detail`. The kernel copies output back during WAIT. Legacy VADD/EXEC are synchronous wrappers over the same async core.
+
+The SQ/CQ pair is shared by all openers. `KICK` rings the shared doorbell, so it may dispatch deferred commands submitted by more than one file. The driver caps tracked commands at `SQ_SIZE - 1` so the completion queue cannot overrun, and release dispatches/reaps any deferred commands before freeing their buffers.
 
 ## 10. Extensibility Contract
 
@@ -131,6 +151,7 @@ A third-party accelerator is "AXON-compatible" if it implements: PCI ID/probe co
 | 0x098 | `CQ_SIZE` | RW | entries |
 | 0x09C | `CQ_HEAD` | RW | consumer head (driver writes after consuming) |
 | 0x0A0 | `QUEUE_CTRL` | RW | bit0 ENABLE, bit1 RESET |
+| 0x0A4 | `CQ_TAIL` | RO | device completion producer index |
 
 ### SQE (48 bytes)
 `opcode,u32; flags,u32; len,u32; dims,u32; tag,u32; reserved,u32; src_a,u64; src_b,u64; dst,u64`

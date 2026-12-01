@@ -44,14 +44,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(AxonState, AXON_PCI)
 #define REG_CQ_SIZE     0x098
 #define REG_CQ_HEAD     0x09C
 #define REG_QUEUE_CTRL  0x0A0
+#define REG_CQ_TAIL     0x0A4
 
 #define AXON_MAGIC   0x41584F4E /* "AXON" */
-#define AXON_VERSION 0x00000300 /* v0.3.0 adds COPY/DOT/MATMUL */
+#define AXON_VERSION 0x00000400 /* v0.4.0 adds async submission/CQ tail */
 
 #define AXON_CAP_COPY      (1u << 0)
 #define AXON_CAP_VADD      (1u << 1)
 #define AXON_CAP_DOT       (1u << 2)
 #define AXON_CAP_MATMUL    (1u << 3)
+#define AXON_CAP_ASYNC     (1u << 4)
 #define AXON_CAP_MSI       (1u << 8)
 #define AXON_CAP_DMA64     (1u << 16)
 
@@ -346,7 +348,7 @@ static uint64_t axon_mmio_read(void *opaque, hwaddr addr, unsigned size)
         break;
     case REG_CAP:
         val = AXON_CAP_COPY | AXON_CAP_VADD | AXON_CAP_DOT | AXON_CAP_MATMUL |
-              AXON_CAP_MSI | AXON_CAP_DMA64;
+              AXON_CAP_ASYNC | AXON_CAP_MSI | AXON_CAP_DMA64;
         break;
     case REG_STATUS:
         val = s->status;
@@ -402,6 +404,7 @@ static uint64_t axon_mmio_read(void *opaque, hwaddr addr, unsigned size)
     case REG_CQ_SIZE: val = s->cq_size; break;
     case REG_CQ_HEAD: val = s->cq_head; break;
     case REG_QUEUE_CTRL: val = s->queue_ctrl; break;
+    case REG_CQ_TAIL: val = s->cq_tail; break;
     default:
         qemu_log_mask(LOG_UNIMP,
                       "axon: unimplemented read at 0x%" HWADDR_PRIx "\n", addr);

@@ -8,6 +8,8 @@
 #include <linux/mutex.h>
 #include <linux/wait.h>
 #include <linux/io.h>
+#include <linux/list.h>
+#include <linux/spinlock.h>
 
 #include "axon_uapi.h"
 
@@ -43,6 +45,7 @@
 #define AXON_REG_CQ_SIZE     0x098
 #define AXON_REG_CQ_HEAD     0x09C
 #define AXON_REG_QUEUE_CTRL  0x0A0
+#define AXON_REG_CQ_TAIL     0x0A4
 
 #define AXON_MAGIC   0x41584F4E
 
@@ -84,12 +87,15 @@ struct axon_dev {
 	void __iomem *bar0;
 	resource_size_t bar0_len;
 	int irq;
-	wait_queue_head_t wq;
-	struct mutex cmd_lock; /* serializes command submission (Phase 2) */
-	bool cmd_done;
-	bool cmd_err;
-	u32 last_irq_status;
+	struct mutex cmd_lock; /* serializes SQ publication and doorbells */
+	wait_queue_head_t async_wq;
+	spinlock_t cq_lock; /* protects CQ head and the in-flight command list */
+	struct list_head cmds;
+	u32 nr_cmds;
+	u32 next_tag;
 	u32 irq_count;
+	u32 last_irq_status;
+	u32 sq_pending;
 	struct cdev cdev;
 	struct device *chrdev;
 	dev_t devt;

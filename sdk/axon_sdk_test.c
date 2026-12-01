@@ -9,6 +9,9 @@ int main(int argc, char **argv)
 	struct axon_info info;
 	int32_t a[32], b[32], out[32];
 	int32_t ma[20], mb[15], mout[12];
+	int32_t out1[32], out2[32];
+	struct axon_wait_result wr;
+	uint64_t tag1, tag2;
 	int64_t expect;
 	unsigned i, row, col, idx;
 	int ret;
@@ -88,6 +91,50 @@ int main(int argc, char **argv)
 					row, col);
 				return 2;
 			}
+		}
+	}
+
+	memset(out1, 0, sizeof(out1));
+	memset(out2, 0, sizeof(out2));
+	ret = axon_submit(dev, AXON_OP_VADD, a, b, out1, 32, 0,
+			  AXON_SUBMIT_DEFER, &tag1);
+	if (ret) {
+		fprintf(stderr, "axon_submit(VADD): %s\n", axon_error_string(ret));
+		return 2;
+	}
+	ret = axon_submit(dev, AXON_OP_COPY, a, NULL, out2, 32, 0,
+			  AXON_SUBMIT_DEFER, &tag2);
+	if (ret) {
+		fprintf(stderr, "axon_submit(COPY): %s\n", axon_error_string(ret));
+		return 2;
+	}
+	ret = axon_kick(dev);
+	if (ret) {
+		fprintf(stderr, "axon_kick: %s\n", axon_error_string(ret));
+		return 2;
+	}
+	ret = axon_wait(dev, tag1, 1000, 0, &wr);
+	if (ret || wr.status) {
+		fprintf(stderr, "axon_wait(VADD): %s status=%d\n",
+			axon_error_string(ret), wr.status);
+		return 2;
+	}
+	for (i = 0; i < 32; i++) {
+		if (out1[i] != a[i] + b[i]) {
+			fprintf(stderr, "ASYNC VADD mismatch i=%u\n", i);
+			return 2;
+		}
+	}
+	ret = axon_wait(dev, tag2, 1000, 0, &wr);
+	if (ret || wr.status) {
+		fprintf(stderr, "axon_wait(COPY): %s status=%d\n",
+			axon_error_string(ret), wr.status);
+		return 2;
+	}
+	for (i = 0; i < 32; i++) {
+		if (out2[i] != a[i]) {
+			fprintf(stderr, "ASYNC COPY mismatch i=%u\n", i);
+			return 2;
 		}
 	}
 

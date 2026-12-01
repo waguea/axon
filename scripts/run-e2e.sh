@@ -36,7 +36,7 @@ scp "${SCP_OPTS[@]}" -r "$AXON/kernel" "$AXON/sdk" "$AXON/examples" "$AXON/bench
 	make
 	sudo rmmod axon 2>/dev/null || true
 	sudo insmod axon.ko
-	sudo dmesg | grep -q "AXON selftests VADD/COPY/DOT/MATMUL OK"
+	sudo dmesg | grep -q "AXON selftests VADD/COPY/DOT/MATMUL/ASYNC OK"
 	cd /tmp/axon/sdk
 	make clean
 	make test
@@ -46,9 +46,11 @@ scp "${SCP_OPTS[@]}" -r "$AXON/kernel" "$AXON/sdk" "$AXON/examples" "$AXON/bench
 	make
 	sudo ./ops_userspace /dev/axon0
 	sudo ./vadd_userspace /dev/axon0
+	sudo ./async_userspace /dev/axon0
 	cd /tmp/axon/bench
 	make clean
 	make
 	sudo ./axon_bench /dev/axon0 1024 100
+	sudo ./axon_bench /dev/axon0 1024 100 8
 	sudo rmmod axon
 '

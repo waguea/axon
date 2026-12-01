@@ -44,7 +44,8 @@ int main(int argc, char **argv)
 	printf("version=0x%08x caps=0x%08x max_len=%u ring_size=%u\n",
 	       info.version, info.caps, info.max_len, info.ring_size);
 	if (!(info.caps & AXON_CAP_COPY) || !(info.caps & AXON_CAP_VADD) ||
-	    !(info.caps & AXON_CAP_DOT) || !(info.caps & AXON_CAP_MATMUL)) {
+	    !(info.caps & AXON_CAP_DOT) || !(info.caps & AXON_CAP_MATMUL) ||
+	    !(info.caps & AXON_CAP_ASYNC)) {
 		fprintf(stderr, "missing opcode capability\n");
 		return 2;
 	}

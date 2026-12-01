@@ -16,6 +16,7 @@ test -f kernel/axon_main.c
 test -f kernel/axon_uapi.h
 test -f sdk/axon.c
 test -f examples/Makefile
+test -f examples/async_userspace.c
 test -f spec/axon-hw-interface.md
 
 test -x scripts/rebuild-qemu.sh
@@ -36,8 +37,12 @@ grep -q 'AXON_OP_MATMUL' qemu-device/axon-pci.c
 grep -q 'AXON_IOCTL_EXEC' kernel/axon_uapi.h
 grep -q 'AXON_IOCTL_GET_INFO' kernel/axon_main.c
 grep -q 'axon_matmul' sdk/axon.c
+grep -q 'axon_submit' sdk/axon.c
+grep -q 'AXON_IOCTL_SUBMIT' kernel/axon_uapi.h
+grep -q 'AXON_REG_CQ_TAIL' kernel/axon.h
 grep -q 'axon_bench' bench/Makefile
 grep -q 'axon_uapi.h' examples/ops_userspace.c
+grep -q 'async_userspace' examples/Makefile
 
 make -C sdk clean all
 make -C bench clean all

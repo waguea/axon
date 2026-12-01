@@ -25,8 +25,9 @@ and a runnable QEMU ARM64 guest.
 - 64-bit DMA addresses
 - SQ/CQ descriptor rings
 - COPY, VADD, DOT, and MATMUL operations
-- `/dev/axonX` with legacy VADD and generic execution ioctls
-- Probe-time and userspace functional selftests
+- Async SUBMIT/WAIT/KICK ioctls with multiple outstanding commands
+- `/dev/axonX` with legacy VADD/EXEC and async submission paths
+- Probe-time and userspace functional selftests, including deferred batches
 
 ## Build
 
@@ -54,7 +55,9 @@ cd /path/to/axon
 sudo ./sdk/axon_sdk_test /dev/axon0
 sudo ./examples/ops_userspace /dev/axon0
 sudo ./examples/vadd_userspace /dev/axon0
+sudo ./examples/async_userspace /dev/axon0
 sudo ./bench/axon_bench /dev/axon0 1024 100
+sudo ./bench/axon_bench /dev/axon0 1024 100 8
 ```
 
 The VM can be started with:
@@ -79,4 +82,10 @@ Run the host-side source and build checks with:
 
 ```sh
 ./tests/host_check.sh
+```
+
+Run the full host-to-guest verification with:
+
+```sh
+./scripts/run-e2e.sh
 ```
