@@ -118,3 +118,11 @@ Phase 1 ran VADD in `probe()` for bring-up. Real drivers expose a stable userspa
 - `vadd_userspace /dev/axon0` with len=1024: `VADD userspace OK`.
 - 20 repeated ioctl submissions: PASS.
 - `rmmod` clean.
+
+### 2b.1 Descriptor rings + doorbells
+
+Added SQ/CQ MMIO registers, SQE/CQE formats, and ring processing in `axon-pci`. Driver allocates coherent SQ/CQ, programs base/size, enables queue, writes SQE, rings `SQ_TAIL` doorbell, waits for IRQ, consumes CQE, updates `CQ_HEAD`.
+
+**Bug found:** ring path initially timed out (`irq=0`, `cqe.tag=0`) because driver never set `CMD_CTRL.IRQ_ON_DONE`; QEMU only raised IRQ when that bit was set. Fix: set `CMD_CTRL.IRQ_ON_DONE` before ringing doorbell.
+
+**Verified after fix:** probe selftest VADD OK, `/dev/axon0` ioctl VADD len=1024 OK, 20 repeated submissions PASS, clean rmmod.
