@@ -20,6 +20,7 @@ fi
 
 exec "$QEMU" \
   -name axon-dev \
+  -pidfile "$PID" \
   -machine virt,gic-version=3,highmem=on \
   -accel hvf -cpu host \
   -smp 4 -m 6G \

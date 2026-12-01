@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * AXON PCIe accelerator driver - Phase 2: /dev/axonX + ioctl VADD submission.
+ * AXON PCIe accelerator driver - Phase 3: generic opcode submission.
  *
- * The driver now exposes a char device. Userspace submits VADD via ioctl;
- * kernel copies buffers, programs MMIO/DMA, waits for MSI completion, copies
- * result back. This keeps the unsafe DMA addresses inside the kernel.
+ * The driver exposes /dev/axonX. Userspace submits COPY/VADD/DOT/MATMUL via
+ * ioctl; the kernel copies buffers, publishes a SQ descriptor (or falls back
+ * to MMIO), waits for completion, consumes the CQE, and copies results back.
+ * DMA addresses stay inside the kernel.
  */
 
 #include <linux/module.h>
@@ -53,8 +54,19 @@ static int axon_ring_init(struct axon_dev *adev)
 				      &adev->sq_dma, GFP_KERNEL);
 	adev->cq = dma_alloc_coherent(&pdev->dev, sizeof(*adev->cq) * AXON_RING_SIZE,
 				      &adev->cq_dma, GFP_KERNEL);
-	if (!adev->sq || !adev->cq)
+	if (!adev->sq || !adev->cq) {
+		if (adev->sq)
+			dma_free_coherent(&pdev->dev,
+					  sizeof(*adev->sq) * AXON_RING_SIZE,
+					  adev->sq, adev->sq_dma);
+		if (adev->cq)
+			dma_free_coherent(&pdev->dev,
+					  sizeof(*adev->cq) * AXON_RING_SIZE,
+					  adev->cq, adev->cq_dma);
+		adev->sq = NULL;
+		adev->cq = NULL;
 		return -ENOMEM;
+	}
 	memset(adev->sq, 0, sizeof(*adev->sq) * AXON_RING_SIZE);
 	memset(adev->cq, 0, sizeof(*adev->cq) * AXON_RING_SIZE);
 	adev->sq_tail = 0;
@@ -68,6 +80,7 @@ static int axon_ring_init(struct axon_dev *adev)
 	axon_write32(adev, AXON_REG_CQ_BASE_HI, upper_32_bits(adev->cq_dma));
 	axon_write32(adev, AXON_REG_CQ_SIZE, AXON_RING_SIZE);
 	axon_write32(adev, AXON_REG_CQ_HEAD, 0);
+	axon_write32(adev, AXON_REG_QUEUE_CTRL, 2u);
 	axon_write32(adev, AXON_REG_QUEUE_CTRL, 1u);
 	adev->ring_enabled = true;
 	dev_info(&pdev->dev, "AXON rings enabled sq=%pad cq=%pad\n", &adev->sq_dma, &adev->cq_dma);
@@ -89,205 +102,339 @@ static void axon_ring_cleanup(struct axon_dev *adev)
 	adev->cq = NULL;
 }
 
-static int axon_submit_vadd_ring(struct axon_dev *adev, const s32 *src_a, const s32 *src_b,
-				 s32 *dst, u32 len)
+static void axon_ring_recover(struct axon_dev *adev)
+{
+	axon_write32(adev, AXON_REG_QUEUE_CTRL, 2u);
+	if (adev->sq)
+		memset(adev->sq, 0, sizeof(*adev->sq) * AXON_RING_SIZE);
+	if (adev->cq)
+		memset(adev->cq, 0, sizeof(*adev->cq) * AXON_RING_SIZE);
+	adev->sq_tail = 0;
+	adev->cq_head = 0;
+	axon_write32(adev, AXON_REG_SQ_TAIL, 0);
+	axon_write32(adev, AXON_REG_CQ_HEAD, 0);
+	axon_write32(adev, AXON_REG_QUEUE_CTRL, 1u);
+}
+
+static bool axon_decode_dims(u32 dims, u32 *m, u32 *k, u32 *n)
+{
+	*m = dims & 0x3ffu;
+	*k = (dims >> 10) & 0x3ffu;
+	*n = (dims >> 20) & 0x3ffu;
+	return *m && *k && *n;
+}
+
+static int axon_exec_shape(u32 opcode, u32 len, u32 dims,
+			   u32 *a_elems, u32 *b_elems, u32 *out_elems)
+{
+	u32 m, k, n;
+
+	switch (opcode) {
+	case AXON_OP_COPY:
+		if (!len || len > AXON_MAX_LEN)
+			return -EINVAL;
+		*a_elems = len;
+		*b_elems = 0;
+		*out_elems = len;
+		return 0;
+	case AXON_OP_VADD:
+		if (!len || len > AXON_MAX_LEN)
+			return -EINVAL;
+		*a_elems = *b_elems = *out_elems = len;
+		return 0;
+	case AXON_OP_DOT:
+		if (!len || len > AXON_MAX_LEN)
+			return -EINVAL;
+		*a_elems = *b_elems = len;
+		*out_elems = 1;
+		return 0;
+	case AXON_OP_MATMUL:
+		if (!axon_decode_dims(dims, &m, &k, &n))
+			return -EINVAL;
+		if ((u64)m * k > AXON_MAX_LEN || (u64)k * n > AXON_MAX_LEN ||
+		    (u64)m * n > AXON_MAX_LEN)
+			return -EINVAL;
+		*a_elems = m * k;
+		*b_elems = k * n;
+		*out_elems = m * n;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int axon_submit_cmd(struct axon_dev *adev, u32 opcode, u32 len, u32 dims,
+			   const s32 *src_a, const s32 *src_b, s32 *dst)
 {
 	struct pci_dev *pdev = adev->pdev;
 	dma_addr_t src_a_dma = 0, src_b_dma = 0, dst_dma = 0;
 	s32 *k_src_a = NULL, *k_src_b = NULL, *k_dst = NULL;
-	size_t bytes = len * sizeof(s32);
+	size_t a_bytes, b_bytes, out_bytes;
+	u32 a_elems, b_elems, out_elems;
+	u32 completion_before, completion_after, status;
 	struct axon_sqe *sqe;
 	struct axon_cqe *cqe;
 	u32 slot, tag;
 	long wait_ret;
-	int ret = 0;
+	int ret;
 
-	k_src_a = dma_alloc_coherent(&pdev->dev, bytes, &src_a_dma, GFP_KERNEL);
-	k_src_b = dma_alloc_coherent(&pdev->dev, bytes, &src_b_dma, GFP_KERNEL);
-	k_dst   = dma_alloc_coherent(&pdev->dev, bytes, &dst_dma, GFP_KERNEL);
-	if (!k_src_a || !k_src_b || !k_dst) { ret = -ENOMEM; goto out; }
-	memcpy(k_src_a, src_a, bytes);
-	memcpy(k_src_b, src_b, bytes);
-	memset(k_dst, 0, bytes);
+	ret = axon_exec_shape(opcode, len, dims, &a_elems, &b_elems, &out_elems);
+	if (ret)
+		return ret;
+
+	a_bytes = (size_t)a_elems * sizeof(s32);
+	b_bytes = (size_t)b_elems * sizeof(s32);
+	out_bytes = (size_t)out_elems * sizeof(s32);
+
+	k_src_a = dma_alloc_coherent(&pdev->dev, a_bytes, &src_a_dma, GFP_KERNEL);
+	if (b_elems)
+		k_src_b = dma_alloc_coherent(&pdev->dev, b_bytes, &src_b_dma, GFP_KERNEL);
+	k_dst = dma_alloc_coherent(&pdev->dev, out_bytes, &dst_dma, GFP_KERNEL);
+	if (!k_src_a || (b_elems && !k_src_b) || !k_dst) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	memcpy(k_src_a, src_a, a_bytes);
+	if (b_elems)
+		memcpy(k_src_b, src_b, b_bytes);
+	memset(k_dst, 0, out_bytes);
 
 	mutex_lock(&adev->cmd_lock);
-	slot = adev->sq_tail % AXON_RING_SIZE;
-	tag = adev->sq_tail + 1;
-	sqe = &adev->sq[slot];
-	sqe->opcode = AXON_OP_VADD;
-	sqe->flags = 0;
-	sqe->len = len;
-	sqe->tag = tag;
-	sqe->src_a = src_a_dma;
-	sqe->src_b = src_b_dma;
-	sqe->dst = dst_dma;
 	adev->cmd_done = false;
 	adev->cmd_err = false;
-	axon_write32(adev, AXON_REG_CMD_CTRL, AXON_CMD_IRQ_ON_DONE);
-	wmb();
-	adev->sq_tail = (adev->sq_tail + 1) % AXON_RING_SIZE;
-	axon_write32(adev, AXON_REG_SQ_TAIL, adev->sq_tail); /* doorbell */
+	completion_before = axon_read32(adev, AXON_REG_COMPLETION);
+
+	if (adev->ring_enabled) {
+		slot = adev->sq_tail % AXON_RING_SIZE;
+		tag = adev->sq_tail + 1;
+		sqe = &adev->sq[slot];
+		sqe->opcode = opcode;
+		sqe->flags = 0;
+		sqe->len = len;
+		sqe->dims = dims;
+		sqe->tag = tag;
+		sqe->reserved = 0;
+		sqe->src_a = src_a_dma;
+		sqe->src_b = src_b_dma;
+		sqe->dst = dst_dma;
+		axon_write32(adev, AXON_REG_CMD_CTRL, AXON_CMD_IRQ_ON_DONE);
+		wmb();
+		adev->sq_tail = (adev->sq_tail + 1) % AXON_RING_SIZE;
+		axon_write32(adev, AXON_REG_SQ_TAIL, adev->sq_tail);
+	} else {
+		axon_write32(adev, AXON_REG_SRC_A_LO, lower_32_bits(src_a_dma));
+		axon_write32(adev, AXON_REG_SRC_A_HI, upper_32_bits(src_a_dma));
+		axon_write32(adev, AXON_REG_SRC_B_LO, lower_32_bits(src_b_dma));
+		axon_write32(adev, AXON_REG_SRC_B_HI, upper_32_bits(src_b_dma));
+		axon_write32(adev, AXON_REG_DST_LO, lower_32_bits(dst_dma));
+		axon_write32(adev, AXON_REG_DST_HI, upper_32_bits(dst_dma));
+		axon_write32(adev, AXON_REG_LEN, len);
+		axon_write32(adev, AXON_REG_DIMS, dims);
+		axon_write32(adev, AXON_REG_CMD_OPCODE, opcode);
+		wmb();
+		axon_write32(adev, AXON_REG_CMD_CTRL,
+			     AXON_CMD_START | AXON_CMD_IRQ_ON_DONE);
+	}
 
 	wait_ret = wait_event_interruptible_timeout(adev->wq,
 						    adev->cmd_done || adev->cmd_err,
 						    msecs_to_jiffies(1000));
-	if (wait_ret < 0) { ret = (int)wait_ret; mutex_unlock(&adev->cmd_lock); goto out; }
-	cqe = &adev->cq[adev->cq_head % AXON_RING_SIZE];
-	if (wait_ret == 0) {
-		dev_err(&pdev->dev, "ring timeout tag=%u sq_tail=%u cq_head=%u cqe.tag=%u cqe.status=%u irq=%u\n",
-			tag, adev->sq_tail, adev->cq_head, cqe->tag, cqe->status, adev->irq_count);
-		ret = -ETIMEDOUT; mutex_unlock(&adev->cmd_lock); goto out;
+
+	/*
+	 * A lost or coalesced IRQ must not wedge the queue. Since the reference
+	 * device is synchronous, a completed command is already visible in the
+	 * CQE (ring path) or COMPLETION counter (MMIO path).
+	 */
+	if (wait_ret <= 0 && !adev->cmd_done && !adev->cmd_err) {
+		if (adev->ring_enabled) {
+			dma_rmb();
+			cqe = &adev->cq[adev->cq_head % AXON_RING_SIZE];
+			if (cqe->tag == tag &&
+			    cqe->completion == completion_before + 1)
+				adev->cmd_done = true;
+		} else if (axon_read32(adev, AXON_REG_COMPLETION) ==
+			   completion_before + 1) {
+			adev->cmd_done = true;
+		}
 	}
-	if (cqe->tag != tag || cqe->status != 0) {
-		dev_err(&pdev->dev, "ring cqe bad tag=%u got=%u status=%u\n", tag, cqe->tag, cqe->status);
-		ret = -EIO;
+
+	if (wait_ret <= 0 && !adev->cmd_done && !adev->cmd_err) {
+		if (wait_ret == 0)
+			dev_err(&pdev->dev,
+				"axon timeout op=%u len=%u dims=0x%x irq=%u\n",
+				opcode, len, dims, adev->irq_count);
+		axon_write32(adev, AXON_REG_CMD_CTRL, AXON_CMD_ABORT);
+		if (adev->ring_enabled)
+			axon_ring_recover(adev);
+		ret = wait_ret < 0 ? (int)wait_ret : -ETIMEDOUT;
 		mutex_unlock(&adev->cmd_lock);
 		goto out;
 	}
-	adev->cq_head = (adev->cq_head + 1) % AXON_RING_SIZE;
-	axon_write32(adev, AXON_REG_CQ_HEAD, adev->cq_head);
+
+	if (adev->ring_enabled) {
+		dma_rmb();
+		cqe = &adev->cq[adev->cq_head % AXON_RING_SIZE];
+		if (cqe->tag != tag ||
+		    cqe->completion != completion_before + 1) {
+			dev_err(&pdev->dev,
+				"axon cqe bad op=%u tag=%u got=%u completion=%u\n",
+				opcode, tag, cqe->tag, cqe->completion);
+			axon_ring_recover(adev);
+			ret = -EIO;
+			mutex_unlock(&adev->cmd_lock);
+			goto out;
+		}
+		adev->cq_head = (adev->cq_head + 1) % AXON_RING_SIZE;
+		axon_write32(adev, AXON_REG_CQ_HEAD, adev->cq_head);
+		if (cqe->status != 0) {
+			dev_err(&pdev->dev,
+				"axon device error op=%u tag=%u err=%u\n",
+				opcode, tag, cqe->err_detail);
+			ret = -EIO;
+			mutex_unlock(&adev->cmd_lock);
+			goto out;
+		}
+	} else {
+		status = axon_read32(adev, AXON_REG_STATUS);
+		completion_after = axon_read32(adev, AXON_REG_COMPLETION);
+		if (adev->cmd_err || (status & AXON_STATUS_ERR)) {
+			dev_err(&pdev->dev,
+				"axon device error op=%u status=0x%x err=%u\n",
+				opcode, status, axon_read32(adev, AXON_REG_ERR_DETAIL));
+			ret = -EIO;
+			mutex_unlock(&adev->cmd_lock);
+			goto out;
+		}
+		if (completion_after != completion_before + 1) {
+			dev_err(&pdev->dev, "axon completion mismatch %u->%u\n",
+				completion_before, completion_after);
+			ret = -EIO;
+			mutex_unlock(&adev->cmd_lock);
+			goto out;
+		}
+	}
 	mutex_unlock(&adev->cmd_lock);
-	memcpy(dst, k_dst, bytes);
+
+	memcpy(dst, k_dst, out_bytes);
 out:
-	if (k_src_a) dma_free_coherent(&pdev->dev, bytes, k_src_a, src_a_dma);
-	if (k_src_b) dma_free_coherent(&pdev->dev, bytes, k_src_b, src_b_dma);
-	if (k_dst) dma_free_coherent(&pdev->dev, bytes, k_dst, dst_dma);
+	if (k_src_a)
+		dma_free_coherent(&pdev->dev, a_bytes, k_src_a, src_a_dma);
+	if (k_src_b)
+		dma_free_coherent(&pdev->dev, b_bytes, k_src_b, src_b_dma);
+	if (k_dst)
+		dma_free_coherent(&pdev->dev, out_bytes, k_dst, dst_dma);
 	return ret;
 }
 
 int axon_submit_vadd(struct axon_dev *adev, const s32 *src_a, const s32 *src_b,
 		     s32 *dst, u32 len)
 {
-	struct pci_dev *pdev = adev->pdev;
-	dma_addr_t src_a_dma = 0, src_b_dma = 0, dst_dma = 0;
-	s32 *k_src_a = NULL, *k_src_b = NULL, *k_dst = NULL;
-	size_t bytes = len * sizeof(s32);
-	u32 status, completion_before, completion_after, i;
-	long wait_ret;
-	int ret = 0;
-
-	if (len == 0 || len > AXON_MAX_LEN)
-		return -EINVAL;
-	if (adev->ring_enabled)
-		return axon_submit_vadd_ring(adev, src_a, src_b, dst, len);
-
-	k_src_a = dma_alloc_coherent(&pdev->dev, bytes, &src_a_dma, GFP_KERNEL);
-	k_src_b = dma_alloc_coherent(&pdev->dev, bytes, &src_b_dma, GFP_KERNEL);
-	k_dst   = dma_alloc_coherent(&pdev->dev, bytes, &dst_dma, GFP_KERNEL);
-	if (!k_src_a || !k_src_b || !k_dst) {
-		ret = -ENOMEM;
-		goto out;
-	}
-
-	memcpy(k_src_a, src_a, bytes);
-	memcpy(k_src_b, src_b, bytes);
-	memset(k_dst, 0, bytes);
-
-	mutex_lock(&adev->cmd_lock);
-	completion_before = axon_read32(adev, AXON_REG_COMPLETION);
-	adev->cmd_done = false;
-	adev->cmd_err = false;
-
-	axon_write32(adev, AXON_REG_SRC_A_LO, lower_32_bits(src_a_dma));
-	axon_write32(adev, AXON_REG_SRC_A_HI, upper_32_bits(src_a_dma));
-	axon_write32(adev, AXON_REG_SRC_B_LO, lower_32_bits(src_b_dma));
-	axon_write32(adev, AXON_REG_SRC_B_HI, upper_32_bits(src_b_dma));
-	axon_write32(adev, AXON_REG_DST_LO, lower_32_bits(dst_dma));
-	axon_write32(adev, AXON_REG_DST_HI, upper_32_bits(dst_dma));
-	axon_write32(adev, AXON_REG_LEN, len);
-	axon_write32(adev, AXON_REG_CMD_OPCODE, AXON_OP_VADD);
-	wmb();
-	axon_write32(adev, AXON_REG_CMD_CTRL, AXON_CMD_START | AXON_CMD_IRQ_ON_DONE);
-
-	wait_ret = wait_event_interruptible_timeout(adev->wq,
-						    adev->cmd_done || adev->cmd_err,
-						    msecs_to_jiffies(1000));
-	status = axon_read32(adev, AXON_REG_STATUS);
-	completion_after = axon_read32(adev, AXON_REG_COMPLETION);
-	if (wait_ret < 0) {
-		ret = (int)wait_ret;
-		mutex_unlock(&adev->cmd_lock);
-		goto out;
-	}
-	if (wait_ret == 0) {
-		dev_err(&pdev->dev, "VADD timeout len=%u status=0x%x\n", len, status);
-		ret = -ETIMEDOUT;
-		mutex_unlock(&adev->cmd_lock);
-		goto out;
-	}
-	if (adev->cmd_err || (status & AXON_STATUS_ERR)) {
-		dev_err(&pdev->dev, "VADD device error len=%u status=0x%x err=%u\n",
-			len, status, axon_read32(adev, AXON_REG_ERR_DETAIL));
-		ret = -EIO;
-		mutex_unlock(&adev->cmd_lock);
-		goto out;
-	}
-	if (completion_after != completion_before + 1) {
-		dev_err(&pdev->dev, "VADD completion mismatch %u->%u\n",
-			completion_before, completion_after);
-		ret = -EIO;
-		mutex_unlock(&adev->cmd_lock);
-		goto out;
-	}
-	mutex_unlock(&adev->cmd_lock);
-
-	for (i = 0; i < len; i++) {
-		s32 expect = src_a[i] + src_b[i];
-		if (k_dst[i] != expect) {
-			dev_err(&pdev->dev, "VADD mismatch i=%u got=%d expect=%d\n",
-				i, k_dst[i], expect);
-			ret = -EIO;
-			goto out;
-		}
-	}
-	memcpy(dst, k_dst, bytes);
-
-out:
-	if (k_src_a)
-		dma_free_coherent(&pdev->dev, bytes, k_src_a, src_a_dma);
-	if (k_src_b)
-		dma_free_coherent(&pdev->dev, bytes, k_src_b, src_b_dma);
-	if (k_dst)
-		dma_free_coherent(&pdev->dev, bytes, k_dst, dst_dma);
-	return ret;
+	return axon_submit_cmd(adev, AXON_OP_VADD, len, 0, src_a, src_b, dst);
 }
 EXPORT_SYMBOL_GPL(axon_submit_vadd);
 
-static long axon_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+static long axon_ioctl_exec(struct axon_dev *adev, unsigned long arg)
 {
-	struct axon_dev *adev = file->private_data;
-	struct axon_vadd_cmd ucmd;
+	struct axon_exec_cmd ucmd;
 	s32 *src_a = NULL, *src_b = NULL, *dst = NULL;
-	size_t bytes;
+	u32 a_elems, b_elems, out_elems;
+	size_t a_bytes, b_bytes, out_bytes;
 	int ret;
 
-	if (cmd != AXON_IOCTL_VADD)
-		return -ENOTTY;
 	if (copy_from_user(&ucmd, (void __user *)arg, sizeof(ucmd)))
 		return -EFAULT;
-	if (ucmd.flags != 0 || ucmd.len == 0 || ucmd.len > AXON_MAX_LEN)
+	if (ucmd.flags)
 		return -EINVAL;
+	ret = axon_exec_shape(ucmd.opcode, ucmd.len, ucmd.dims,
+			      &a_elems, &b_elems, &out_elems);
+	if (ret)
+		return ret;
 
-	bytes = ucmd.len * sizeof(s32);
-	src_a = memdup_user(u64_to_user_ptr(ucmd.src_a), bytes);
+	a_bytes = (size_t)a_elems * sizeof(s32);
+	b_bytes = (size_t)b_elems * sizeof(s32);
+	out_bytes = (size_t)out_elems * sizeof(s32);
+
+	src_a = memdup_user(u64_to_user_ptr(ucmd.src_a), a_bytes);
 	if (IS_ERR(src_a))
 		return PTR_ERR(src_a);
-	src_b = memdup_user(u64_to_user_ptr(ucmd.src_b), bytes);
-	if (IS_ERR(src_b)) {
-		ret = PTR_ERR(src_b);
-		goto out;
+	if (b_elems) {
+		src_b = memdup_user(u64_to_user_ptr(ucmd.src_b), b_bytes);
+		if (IS_ERR(src_b)) {
+			ret = PTR_ERR(src_b);
+			src_b = NULL;
+			goto out;
+		}
 	}
-	dst = kzalloc(bytes, GFP_KERNEL);
+	dst = kzalloc(out_bytes, GFP_KERNEL);
 	if (!dst) {
 		ret = -ENOMEM;
 		goto out;
 	}
 
-	ret = axon_submit_vadd(adev, src_a, src_b, dst, ucmd.len);
+	ret = axon_submit_cmd(adev, ucmd.opcode, ucmd.len, ucmd.dims,
+			      src_a, src_b, dst);
 	if (ret)
 		goto out;
-	if (copy_to_user(u64_to_user_ptr(ucmd.dst), dst, bytes))
+	if (copy_to_user(u64_to_user_ptr(ucmd.dst), dst, out_bytes))
 		ret = -EFAULT;
+out:
+	kfree(src_a);
+	kfree(src_b);
+	kfree(dst);
+	return ret;
+}
+
+static long axon_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct axon_dev *adev = file->private_data;
+	struct axon_vadd_cmd ucmd;
+	struct axon_info info;
+	s32 *src_a = NULL, *src_b = NULL, *dst = NULL;
+	size_t bytes;
+	int ret;
+
+	switch (cmd) {
+	case AXON_IOCTL_VADD:
+		if (copy_from_user(&ucmd, (void __user *)arg, sizeof(ucmd)))
+			return -EFAULT;
+		if (ucmd.flags != 0 || ucmd.len == 0 || ucmd.len > AXON_MAX_LEN)
+			return -EINVAL;
+
+		bytes = ucmd.len * sizeof(s32);
+		src_a = memdup_user(u64_to_user_ptr(ucmd.src_a), bytes);
+		if (IS_ERR(src_a))
+			return PTR_ERR(src_a);
+		src_b = memdup_user(u64_to_user_ptr(ucmd.src_b), bytes);
+		if (IS_ERR(src_b)) {
+			ret = PTR_ERR(src_b);
+			goto out;
+		}
+		dst = kzalloc(bytes, GFP_KERNEL);
+		if (!dst) {
+			ret = -ENOMEM;
+			goto out;
+		}
+
+		ret = axon_submit_vadd(adev, src_a, src_b, dst, ucmd.len);
+		if (ret)
+			goto out;
+		if (copy_to_user(u64_to_user_ptr(ucmd.dst), dst, bytes))
+			ret = -EFAULT;
+		break;
+	case AXON_IOCTL_EXEC:
+		return axon_ioctl_exec(adev, arg);
+	case AXON_IOCTL_GET_INFO:
+		info.version = axon_read32(adev, AXON_REG_VERSION);
+		info.caps = axon_read32(adev, AXON_REG_CAP);
+		info.max_len = AXON_MAX_LEN;
+		info.ring_size = adev->ring_enabled ? AXON_RING_SIZE : 0;
+		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
+			return -EFAULT;
+		return 0;
+	default:
+		return -ENOTTY;
+	}
 out:
 	kfree(src_a);
 	kfree(src_b);
@@ -395,18 +542,67 @@ static void axon_teardown_irqs(struct axon_dev *adev)
 
 static int axon_run_selftests(struct axon_dev *adev)
 {
-	u32 i;
+	u32 i, row, col, idx, dims;
 	s32 a[16], b[16], out[16];
+	s32 ma[9], mb[9], mout[9], expect;
 	int ret;
 
 	for (i = 0; i < 16; i++) { a[i] = i * 3; b[i] = 1000 + i; out[i] = -1; }
-	ret = axon_submit_vadd(adev, a, b, out, 16);
+	ret = axon_submit_cmd(adev, AXON_OP_VADD, 16, 0, a, b, out);
 	if (ret)
 		return ret;
-	for (i = 0; i < 16; i++)
-		if (out[i] != a[i] + b[i])
+	for (i = 0; i < 16; i++) {
+		if (out[i] != a[i] + b[i]) {
+			dev_err(&adev->pdev->dev, "selftest VADD mismatch i=%u got=%d\n",
+				i, out[i]);
 			return -EIO;
-	dev_info(&adev->pdev->dev, "AXON selftest VADD OK\n");
+		}
+	}
+
+	for (i = 0; i < 16; i++) out[i] = -1;
+	ret = axon_submit_cmd(adev, AXON_OP_COPY, 16, 0, a, NULL, out);
+	if (ret)
+		return ret;
+	for (i = 0; i < 16; i++) {
+		if (out[i] != a[i]) {
+			dev_err(&adev->pdev->dev, "selftest COPY mismatch i=%u got=%d\n",
+				i, out[i]);
+			return -EIO;
+		}
+	}
+
+	expect = 0;
+	for (i = 0; i < 16; i++)
+		expect += a[i] * b[i];
+	ret = axon_submit_cmd(adev, AXON_OP_DOT, 16, 0, a, b, out);
+	if (ret)
+		return ret;
+	if (out[0] != expect) {
+		dev_err(&adev->pdev->dev, "selftest DOT mismatch got=%d expect=%d\n",
+			out[0], expect);
+		return -EIO;
+	}
+
+	for (i = 0; i < 9; i++) { ma[i] = i + 1; mb[i] = 10 * (i + 1); mout[i] = -1; }
+	dims = 3 | (3u << 10) | (3u << 20);
+	ret = axon_submit_cmd(adev, AXON_OP_MATMUL, 0, dims, ma, mb, mout);
+	if (ret)
+		return ret;
+	for (row = 0; row < 3; row++) {
+		for (col = 0; col < 3; col++) {
+			expect = 0;
+			for (idx = 0; idx < 3; idx++)
+				expect += ma[row * 3 + idx] * mb[idx * 3 + col];
+			if (mout[row * 3 + col] != expect) {
+				dev_err(&adev->pdev->dev,
+					"selftest MATMUL mismatch row=%u col=%u got=%d expect=%d\n",
+					row, col, mout[row * 3 + col], expect);
+				return -EIO;
+			}
+		}
+	}
+
+	dev_info(&adev->pdev->dev, "AXON selftests VADD/COPY/DOT/MATMUL OK\n");
 	return 0;
 }
 
@@ -482,9 +678,11 @@ static void axon_remove(struct pci_dev *pdev)
 {
 	struct axon_dev *adev = pci_get_drvdata(pdev);
 
+	if (!adev)
+		return;
 	axon_chrdev_cleanup(adev);
 	axon_ring_cleanup(adev);
-	if (adev && adev->irq)
+	if (adev->irq)
 		axon_teardown_irqs(adev);
 	dev_info(&pdev->dev, "AXON remove\n");
 }

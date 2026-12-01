@@ -126,3 +126,34 @@ Added SQ/CQ MMIO registers, SQE/CQE formats, and ring processing in `axon-pci`. 
 **Bug found:** ring path initially timed out (`irq=0`, `cqe.tag=0`) because driver never set `CMD_CTRL.IRQ_ON_DONE`; QEMU only raised IRQ when that bit was set. Fix: set `CMD_CTRL.IRQ_ON_DONE` before ringing doorbell.
 
 **Verified after fix:** probe selftest VADD OK, `/dev/axon0` ioctl VADD len=1024 OK, 20 repeated submissions PASS, clean rmmod.
+
+## Phase 3 — Full opcode set + generic ioctl ABI
+
+### 3.1 Device
+
+Implemented COPY, DOT, and MATMUL alongside VADD in a shared `axon_execute()` path used by both the MMIO command flow and the SQ/CQ ring. MATMUL decodes 10-bit M/K/N from DIMS, accumulates in int64, and truncates to int32. Error codes are now 1=bad length, 2=bad opcode, 3=bad dims, reported through `STATUS.ERR_DETAIL` and `CQE.err_detail`. VERSION bumped to `0x00000300`.
+
+### 3.2 Driver + UAPI
+
+Added `AXON_IOCTL_EXEC` (generic opcode/len/dims submission) and `AXON_IOCTL_GET_INFO` (version/caps/max_len/ring_size). Driver now validates the shape of every opcode before allocating DMA buffers, uses one `axon_submit_cmd()` for ring and MMIO paths, and keeps `AXON_IOCTL_VADD` for compatibility. Probe selftests cover all four ops.
+
+### 3.3 Bugs found and fixed
+
+- **SQE layout mismatch:** QEMU's naturally aligned SQE is 48 bytes; the driver's `__packed` SQE was 44 bytes. The device read bogus DMA addresses and wrote zeros while still reporting success. Fixed with an explicit `reserved` field and by removing `__packed`; spec now documents a 48-byte SQE.
+- **Stale ring state after failed probe:** a failed probe left SQ/CQ head/tail inside QEMU, so the next driver instance timed out. `QUEUE_CTRL` bit1 RESET now clears ring indices and IRQ status, and the driver asserts reset before enable.
+
+### 3.4 Verification
+
+- `scripts/rebuild-qemu.sh` rebuilds the patched device and re-signs with the HVF entitlement (ninja replaces the signature).
+- Guest probe: `AXON selftests VADD/COPY/DOT/MATMUL OK`, `/dev/axon0` created.
+- `vadd_userspace /dev/axon0` len=1024 PASS; `ops_userspace /dev/axon0` PASS, including GET_INFO, all four ops, and invalid-opcode rejection.
+- 3 `rmmod`/`insmod` cycles with `ops_userspace` PASS; final `rmmod` clean.
+
+### 3.5 Phase 3 hardening + reproducible E2E
+
+- Added `examples/Makefile` with the kernel UAPI include path; both examples now build inside the guest, and the E2E script copies/builds/runs examples plus the benchmark.
+- Fixed the E2E `scp` invocation (`-P` for port, not `-p`) and made the VM use QEMU `-pidfile`, so `stop-vm.sh` actually stops the running process and cleans up stale state.
+- Reconciled spec and device identity: class/subclass `0x1200`, subsystem `0x1AAD:0001`, 64-bit BAR0, `STATUS[15:8]` now carries the error code, and `CMD_CTRL.ABORT` performs best-effort quiesce.
+- Hardened driver completion handling: on a missed IRQ, check the CQE/COMPLETION counter before timing out; on true timeout, write ABORT, reset SQ/CQ via `QUEUE_CTRL`, and restart from head/tail 0. Error CQEs are consumed before returning `-EIO`.
+- Expanded host checks to compile the SDK/benchmark, syntax-check shell scripts, and validate the examples Makefile. The SDK selftest now covers COPY/VADD/DOT/MATMUL.
+- Verification: `host_check.sh` PASS, QEMU rebuild PASS, full E2E PASS (`AXON SDK OK version=0x00000300 caps=0x0001010f`, ops/VADD examples PASS, benchmark `len=1024 iterations=100` ~5.2-5.3 Gelem/s).

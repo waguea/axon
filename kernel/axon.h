@@ -57,11 +57,6 @@
 #define AXON_IRQ_DONE  BIT(0)
 #define AXON_IRQ_ERR   BIT(1)
 
-#define AXON_OP_COPY   0
-#define AXON_OP_VADD   1
-#define AXON_OP_DOT    2
-#define AXON_OP_MATMUL 3
-
 #define AXON_MAX_LEN 4096
 #define AXON_RING_SIZE 64
 
@@ -69,11 +64,13 @@ struct axon_sqe {
 	__u32 opcode;
 	__u32 flags;
 	__u32 len;
+	__u32 dims;
 	__u32 tag;
+	__u32 reserved;
 	__u64 src_a;
 	__u64 src_b;
 	__u64 dst;
-} __packed;
+};
 
 struct axon_cqe {
 	__u32 tag;

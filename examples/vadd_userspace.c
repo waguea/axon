@@ -8,15 +8,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#define AXON_IOC_MAGIC 'A'
-struct axon_vadd_cmd {
-	uint64_t src_a;
-	uint64_t src_b;
-	uint64_t dst;
-	uint32_t len;
-	uint32_t flags;
-};
-#define AXON_IOCTL_VADD _IOWR(AXON_IOC_MAGIC, 0x01, struct axon_vadd_cmd)
+#include "axon_uapi.h"
 
 int main(int argc, char **argv)
 {
