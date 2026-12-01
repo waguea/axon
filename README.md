@@ -1,43 +1,64 @@
 # AXON
 
-AXON is a teaching-first Linux accelerator framework for Apple Silicon hosts.
-It combines a virtual PCIe accelerator, a Linux kernel driver, a small C SDK,
-and a runnable QEMU ARM64 guest.
+License: Apache-2.0  
+Host (dev): macOS (Apple Silicon) + patched QEMU (aarch64, HVF)  
+Guest: Linux aarch64  
+Code style: keep changes minimal and consistent with repo (C/Kconfig/Makefiles, shell scripts)  
+Docs: [`spec/axon-hw-interface.md`](spec/axon-hw-interface.md), [`docs/journal.md`](docs/journal.md)
 
-## Repository layout
+AXON is a teaching-first Linux accelerator framework for Apple Silicon hosts. It combines a virtual PCIe accelerator (custom QEMU device), a Linux kernel driver, a small C SDK, examples, and benchmarks—built to be understood end-to-end, from MMIO/DMA rings up through userspace.
 
-- `qemu-device/` - AXON PCIe reference device for QEMU
-- `kernel/` - Linux PCI driver and `/dev/axonX` ioctl interface
-- `sdk/` - C userspace library
-- `examples/` - direct ioctl and SDK-style example programs
-- `bench/` - repeatable userspace benchmark
-- `spec/` - hardware and ABI specification
-- `vm/` - VM image, cloud-init, and launch scripts
-- `docs/journal.md` - implementation and debugging journal
-- `scripts/` - host build and end-to-end helpers
-- `tests/` - host-side source checks
+## What’s in this repo
+
+- `qemu-device/` — AXON PCIe reference device for QEMU (BAR0 MMIO, SQ/CQ rings, MSI/INTx)
+- `kernel/` — Linux PCI driver and `/dev/axonX` ioctl interface
+- `sdk/` — C userspace library
+- `examples/` — direct ioctl and SDK-style example programs
+- `bench/` — repeatable userspace benchmark
+- `spec/` — hardware and ABI specification
+- `vm/` — VM image, cloud-init, and launch scripts
+- `docs/journal.md` — implementation and debugging journal
+- `scripts/` — host build and end-to-end helpers
+- `tests/` — host-side source checks
 
 ## Current features
 
-- PCIe device ID `1AAD:A001`
-- 4 KiB BAR0 register interface
+- PCIe device ID `1AAD:A001` (class `0x120000`, subsystem `1AAD:0001`)
+- 4 KiB BAR0 (64-bit), MMIO register interface
 - MSI and legacy INTx completion signaling
 - 64-bit DMA addresses
-- SQ/CQ descriptor rings
-- COPY, VADD, DOT, and MATMUL operations
-- Async SUBMIT/WAIT/KICK ioctls with multiple outstanding commands
+- SQ/CQ descriptor rings (64 entries), max transfer 4096 bytes
+- Operations: COPY, VADD, DOT, MATMUL
+- Async UAPI: `SUBMIT` / `WAIT` / `KICK` with multiple outstanding commands (deferred doorbells supported)
 - `/dev/axonX` with legacy VADD/EXEC and async submission paths
-- Probe-time and userspace functional selftests, including deferred batches
+- Probe-time and userspace selftests (including deferred async batches)
 
-## Build
+## Quick start
 
-On macOS, build the patched QEMU source:
+### Try it (recommended path)
+
+Run the full host-to-guest verification (builds/pulls dependencies as configured, rebuilds QEMU, boots guest, runs checks):
 
 ```sh
-scripts/rebuild-qemu.sh
+./scripts/run-e2e.sh
 ```
 
-Inside the Linux guest, build and load the driver plus userspace components:
+This exercises host checks, QEMU rebuild, guest bring-up, driver load, selftests, SDK/examples, async example, and benchmarks (including depth 1 and depth 8).
+
+### Installation / prerequisites (host)
+
+- macOS (Apple Silicon) host with Homebrew toolchain as used by `scripts/rebuild-qemu.sh`
+- QEMU is built from source in-tree flow via `scripts/rebuild-qemu.sh` (patched device included)
+
+Rebuild the patched QEMU:
+
+```sh
+./scripts/rebuild-qemu.sh
+```
+
+### Build and run in the guest (Linux aarch64)
+
+From the repo root (shared into the VM / checked out in guest):
 
 ```sh
 cd /path/to/axon/kernel
@@ -48,7 +69,7 @@ make -C ../examples
 make -C ../bench
 ```
 
-Run the userspace examples and benchmark from the repository root:
+Run examples and benchmarks:
 
 ```sh
 cd /path/to/axon
@@ -60,32 +81,39 @@ sudo ./bench/axon_bench /dev/axon0 1024 100
 sudo ./bench/axon_bench /dev/axon0 1024 100 8
 ```
 
-The VM can be started with:
+### VM helpers
 
 ```sh
 ./vm/run-vm.sh
-```
-
-SSH is available after boot through:
-
-```sh
 ./vm/ssh.sh
-```
-
-Stop a running VM with:
-
-```sh
 ./vm/stop-vm.sh
 ```
 
-Run the host-side source and build checks with:
+## Checks
+
+Host-side source/build checks:
 
 ```sh
 ./tests/host_check.sh
 ```
 
-Run the full host-to-guest verification with:
+Full end-to-end verification:
 
 ```sh
 ./scripts/run-e2e.sh
 ```
+
+## Documentation
+
+- Hardware/ABI: [`spec/axon-hw-interface.md`](spec/axon-hw-interface.md)
+- Development journal: [`docs/journal.md`](docs/journal.md)
+
+## Contributing
+
+Bug fixes and documentation improvements are welcome. Please open issues/PRs with clear repro steps and keep changes focused. Feature work should be discussed first so it stays aligned with the teaching-first goals of the project.
+
+## License
+
+AXON is licensed under the Apache License, Version 2.0.
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
