@@ -56,3 +56,39 @@ Command: `brew install meson ninja glib pixman pkg-config cdrtools wget`
 - **SSH key:** host had no `~/.ssh/id_*`; generated `~/.ssh/id_ed25519_axon` and injected via cloud-init.
 
 First boot reached SSH, but cloud-init package install may still be in progress (gcc/make not yet present on first check).
+
+## Phase 1 — Vertical slice (VADD)
+
+### 1.1 Spec + reference study
+
+Studied QEMU `hw/misc/edu.c` and `docs/specs/edu.rst`. Key patterns reused:
+- `TypeInfo` + `PCIDeviceClass::realize/exit` + `pci_register_bar` + `memory_region_init_io`.
+- MSI via `msi_init/msi_notify/msi_uninit`; INTx via `pci_set_irq`.
+- DMA via `pci_dma_read/pci_dma_write` with guest physical/DMA addresses.
+- `qemu_log_mask(LOG_GUEST_ERROR|LOG_UNIMP, ...)` for bad guest behavior.
+
+AXON diverges from EDU by being a **programmable accelerator** (VADD/DOT/MATMUL/COPY opcodes) and by using a spec-first register contract in `spec/axon-hw-interface.md`.
+
+### 1.2 Minimal PCIe device
+
+`qemu-device/axon-pci.c` implements a PCI endpoint: `1AAD:A001`, BAR0 4KB MMIO, MSI capability, little-endian 32-bit registers, RW1C `IRQ_STATUS`. Wired into QEMU build via Kconfig/meson; patch recorded in `qemu-device/axon-qemu-v10.patch` (vendor/qemu is gitignored).
+
+**Gotcha:** incremental ninja rebuild stalled in meson regeneration; workaround was compiling `axon-pci.c.o` directly from the ninja command DB, then linking target.
+
+### 1.3 Minimal kernel probe
+
+`kernel/axon_main.c` uses `pci_driver` with `MODULE_DEVICE_TABLE(pci, ...)`. Probe sequence:
+1. `pcim_enable_device` - powers/enables device.
+2. `pcim_iomap_regions(BIT(0), ...)` + `pcim_iomap_table` - claims and maps BAR0.
+3. `pci_set_master` - enables bus mastering (required before device DMA).
+4. `ioread32` ID/VERSION/CAP - validates AXON magic.
+
+Verified in guest dmesg: `magic=0x41584f4e version=0x00000100 cap=0x0001010f`.
+
+### 1.4/1.5 VADD command + DMA + MSI
+
+**Device:** on `CMD_CTRL.START`, device latches opcode/src/dst/len, does `pci_dma_read` for srcA/srcB, computes int32 VADD, `pci_dma_write` dst, sets `STATUS.DONE`, increments `COMPLETION`, raises MSI `IRQ_DONE`.
+
+**Driver:** allocates coherent DMA buffers via `dma_alloc_coherent` (returns CPU ptr + DMA handle), programs registers, `wmb()`, writes START|IRQ_ON_DONE, sleeps on `wait_queue_head_t` with timeout, verifies result in `dst` buffer. IRQ handler reads RW1C `IRQ_STATUS`, clears it, wakes waiter.
+
+**Result:** `VADD OK (16 elements verified)`, `irq=64 msi=1`, `completion 0->1`, clean `rmmod`.

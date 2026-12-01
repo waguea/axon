@@ -31,4 +31,5 @@ exec "$QEMU" \
   -device virtio-net-pci,netdev=n0 \
   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 \
   -serial mon:stdio \
+  -device axon-pci \
   "$@"
