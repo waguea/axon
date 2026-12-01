@@ -101,3 +101,20 @@ Verified in guest dmesg: `magic=0x41584f4e version=0x00000100 cap=0x0001010f`.
 - Guest kernel lacks KASAN/KMEMLEAK/LOCKDEP in current config; next hardening step is enabling debug kernel config or building a debug kernel/image for memory/race validation.
 
 **Teaching note:** the selftest currently runs in `probe()` for bring-up convenience. This is acceptable for a vertical slice, but production drivers should avoid long blocking work in probe; Phase 2 will move command submission behind a char-dev/ioctl interface.
+
+## Phase 2 — Char device + ioctl ABI
+
+### 2.1 Why char dev/ioctl
+
+Phase 1 ran VADD in `probe()` for bring-up. Real drivers expose a stable userspace boundary. We added `/dev/axon0` with `AXON_IOCTL_VADD`.
+
+**Security boundary:** userspace passes pointers+len; kernel validates, `memdup_user` copies inputs, allocates kernel output, submits DMA using kernel-owned coherent buffers, then `copy_to_user`. Userspace never gets raw DMA addresses.
+
+**Synchronization:** `adev->cmd_lock` mutex serializes command submission; IRQ handler wakes `wait_queue_head_t`; completion counter checked to detect missed/duplicate completions.
+
+### 2.2 Verification
+
+- `insmod axon.ko` creates `/dev/axon0`.
+- `vadd_userspace /dev/axon0` with len=1024: `VADD userspace OK`.
+- 20 repeated ioctl submissions: PASS.
+- `rmmod` clean.
