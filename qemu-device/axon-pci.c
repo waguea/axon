@@ -118,7 +118,6 @@ static void axon_cmd_finish(AxonState *s, bool ok, uint32_t err_detail)
     }
     s->completion++;
     s->cmd_ctrl &= ~AXON_CMD_START;
-    fprintf(stderr, "AXON: finish ok=%d status=0x%x irq_status=0x%x completion=%u\n", ok, s->status, s->irq_status, s->completion);
 }
 
 static void axon_exec_vadd(AxonState *s)
@@ -154,7 +153,6 @@ static void axon_exec_vadd(AxonState *s)
 static void axon_start_cmd(AxonState *s)
 {
     if (s->status & AXON_STATUS_BUSY) {
-        fprintf(stderr, "AXON: start while busy\n");
         return;
     }
 
@@ -169,7 +167,6 @@ static void axon_start_cmd(AxonState *s)
     case AXON_OP_DOT:
     case AXON_OP_MATMUL:
     default:
-        fprintf(stderr, "AXON: unsupported opcode %u\n", s->cmd_opcode);
         axon_cmd_finish(s, false, 2); /* unsupported opcode in this phase */
         break;
     }
@@ -279,7 +276,6 @@ static void axon_mmio_write(void *opaque, hwaddr addr, uint64_t val, unsigned si
         break;
     case REG_CMD_CTRL:
         s->cmd_ctrl = (uint32_t)val;
-        fprintf(stderr, "AXON: CMD_CTRL write val=0x%x op=%u len=%u\n", (uint32_t)val, s->cmd_opcode, s->len);
         if (s->cmd_ctrl & AXON_CMD_START) {
             axon_start_cmd(s);
         }

@@ -92,3 +92,12 @@ Verified in guest dmesg: `magic=0x41584f4e version=0x00000100 cap=0x0001010f`.
 **Driver:** allocates coherent DMA buffers via `dma_alloc_coherent` (returns CPU ptr + DMA handle), programs registers, `wmb()`, writes START|IRQ_ON_DONE, sleeps on `wait_queue_head_t` with timeout, verifies result in `dst` buffer. IRQ handler reads RW1C `IRQ_STATUS`, clears it, wakes waiter.
 
 **Result:** `VADD OK (16 elements verified)`, `irq=64 msi=1`, `completion 0->1`, clean `rmmod`.
+
+### 1.6 Hardening pass (in progress -> baseline)
+
+- Removed debug `fprintf(stderr, ...)` from QEMU device hot path (kept behavior, reduced noise).
+- Replaced single VADD smoke with `axon_do_vadd()` + `axon_run_selftests()`: 1 smoke + 100 stress commands with varying lengths, completion-count check, result verification, DMA alloc/free per command.
+- Verified: 100 stress VADDs pass in one probe; 10 repeated `rmmod/insmod` cycles pass.
+- Guest kernel lacks KASAN/KMEMLEAK/LOCKDEP in current config; next hardening step is enabling debug kernel config or building a debug kernel/image for memory/race validation.
+
+**Teaching note:** the selftest currently runs in `probe()` for bring-up convenience. This is acceptable for a vertical slice, but production drivers should avoid long blocking work in probe; Phase 2 will move command submission behind a char-dev/ioctl interface.

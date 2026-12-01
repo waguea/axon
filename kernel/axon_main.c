@@ -90,48 +90,42 @@ static void axon_teardown_irqs(struct axon_dev *adev)
 	pci_free_irq_vectors(adev->pdev);
 }
 
-static int axon_run_vadd(struct axon_dev *adev)
+static int axon_do_vadd(struct axon_dev *adev, u32 len)
 {
 	struct pci_dev *pdev = adev->pdev;
-	struct axon_vadd_test t = { .len = 16 };
-	size_t bytes = t.len * sizeof(s32);
-	u32 status, completion_before, completion_after;
+	dma_addr_t src_a_dma = 0, src_b_dma = 0, dst_dma = 0;
+	s32 *src_a = NULL, *src_b = NULL, *dst = NULL;
+	size_t bytes = len * sizeof(s32);
+	u32 status, completion_before, completion_after, i;
 	long wait_ret;
-	u32 i;
 	int ret = 0;
 
-	t.src_a = dma_alloc_coherent(&pdev->dev, bytes, &t.src_a_dma, GFP_KERNEL);
-	t.src_b = dma_alloc_coherent(&pdev->dev, bytes, &t.src_b_dma, GFP_KERNEL);
-	t.dst   = dma_alloc_coherent(&pdev->dev, bytes, &t.dst_dma, GFP_KERNEL);
-	if (!t.src_a || !t.src_b || !t.dst) {
+	src_a = dma_alloc_coherent(&pdev->dev, bytes, &src_a_dma, GFP_KERNEL);
+	src_b = dma_alloc_coherent(&pdev->dev, bytes, &src_b_dma, GFP_KERNEL);
+	dst   = dma_alloc_coherent(&pdev->dev, bytes, &dst_dma, GFP_KERNEL);
+	if (!src_a || !src_b || !dst) {
 		ret = -ENOMEM;
 		goto out;
 	}
 
-	for (i = 0; i < t.len; i++) {
-		t.src_a[i] = i * 3;
-		t.src_b[i] = 1000 + i;
-		t.dst[i] = -1;
+	for (i = 0; i < len; i++) {
+		src_a[i] = (s32)(i * 3);
+		src_b[i] = (s32)(1000 + i);
+		dst[i] = -1;
 	}
 
 	completion_before = axon_read32(adev, AXON_REG_COMPLETION);
 	adev->cmd_done = false;
 	adev->cmd_err = false;
 
-	/*
-	 * Program command registers. Write addresses/len/op before START.
-	 * The device latches these on START (single command model in Phase 1).
-	 */
-	axon_write32(adev, AXON_REG_SRC_A_LO, lower_32_bits(t.src_a_dma));
-	axon_write32(adev, AXON_REG_SRC_A_HI, upper_32_bits(t.src_a_dma));
-	axon_write32(adev, AXON_REG_SRC_B_LO, lower_32_bits(t.src_b_dma));
-	axon_write32(adev, AXON_REG_SRC_B_HI, upper_32_bits(t.src_b_dma));
-	axon_write32(adev, AXON_REG_DST_LO, lower_32_bits(t.dst_dma));
-	axon_write32(adev, AXON_REG_DST_HI, upper_32_bits(t.dst_dma));
-	axon_write32(adev, AXON_REG_LEN, t.len);
+	axon_write32(adev, AXON_REG_SRC_A_LO, lower_32_bits(src_a_dma));
+	axon_write32(adev, AXON_REG_SRC_A_HI, upper_32_bits(src_a_dma));
+	axon_write32(adev, AXON_REG_SRC_B_LO, lower_32_bits(src_b_dma));
+	axon_write32(adev, AXON_REG_SRC_B_HI, upper_32_bits(src_b_dma));
+	axon_write32(adev, AXON_REG_DST_LO, lower_32_bits(dst_dma));
+	axon_write32(adev, AXON_REG_DST_HI, upper_32_bits(dst_dma));
+	axon_write32(adev, AXON_REG_LEN, len);
 	axon_write32(adev, AXON_REG_CMD_OPCODE, AXON_OP_VADD);
-
-	/* Ensure MMIO register writes reach device before START. */
 	wmb();
 	axon_write32(adev, AXON_REG_CMD_CTRL, AXON_CMD_START | AXON_CMD_IRQ_ON_DONE);
 
@@ -140,43 +134,63 @@ static int axon_run_vadd(struct axon_dev *adev)
 						    msecs_to_jiffies(1000));
 	status = axon_read32(adev, AXON_REG_STATUS);
 	completion_after = axon_read32(adev, AXON_REG_COMPLETION);
-
-	dev_info(&pdev->dev,
-		 "vadd wait=%ld status=0x%x irq_count=%u last_irq=0x%x completion=%u->%u err=%u\n",
-		 wait_ret, status, adev->irq_count, adev->last_irq_status,
-		 completion_before, completion_after, axon_read32(adev, AXON_REG_ERR_DETAIL));
-
 	if (wait_ret == 0) {
-		dev_err(&pdev->dev, "VADD timeout\n");
+		dev_err(&pdev->dev, "VADD timeout len=%u status=0x%x\n", len, status);
 		ret = -ETIMEDOUT;
 		goto out;
 	}
 	if (adev->cmd_err || (status & AXON_STATUS_ERR)) {
-		dev_err(&pdev->dev, "VADD device error\n");
+		dev_err(&pdev->dev, "VADD device error len=%u status=0x%x err=%u\n",
+			len, status, axon_read32(adev, AXON_REG_ERR_DETAIL));
 		ret = -EIO;
 		goto out;
 	}
-
-	for (i = 0; i < t.len; i++) {
-		s32 expect = t.src_a[i] + t.src_b[i];
-		if (t.dst[i] != expect) {
+	if (completion_after != completion_before + 1) {
+		dev_err(&pdev->dev, "VADD completion mismatch %u->%u\n",
+			completion_before, completion_after);
+		ret = -EIO;
+		goto out;
+	}
+	for (i = 0; i < len; i++) {
+		s32 expect = src_a[i] + src_b[i];
+		if (dst[i] != expect) {
 			dev_err(&pdev->dev, "VADD mismatch i=%u got=%d expect=%d\n",
-				i, t.dst[i], expect);
+				i, dst[i], expect);
 			ret = -EIO;
 			goto out;
 		}
 	}
-
-	dev_info(&pdev->dev, "VADD OK (%u elements verified)\n", t.len);
-
 out:
-	if (t.src_a)
-		dma_free_coherent(&pdev->dev, bytes, t.src_a, t.src_a_dma);
-	if (t.src_b)
-		dma_free_coherent(&pdev->dev, bytes, t.src_b, t.src_b_dma);
-	if (t.dst)
-		dma_free_coherent(&pdev->dev, bytes, t.dst, t.dst_dma);
+	if (src_a)
+		dma_free_coherent(&pdev->dev, bytes, src_a, src_a_dma);
+	if (src_b)
+		dma_free_coherent(&pdev->dev, bytes, src_b, src_b_dma);
+	if (dst)
+		dma_free_coherent(&pdev->dev, bytes, dst, dst_dma);
 	return ret;
+}
+
+static int axon_run_selftests(struct axon_dev *adev)
+{
+	struct pci_dev *pdev = adev->pdev;
+	u32 i;
+	int ret;
+
+	ret = axon_do_vadd(adev, 16);
+	if (ret)
+		return ret;
+
+	/* Stress: repeated commands exercise DMA mapping, IRQ, completion. */
+	for (i = 0; i < 100; i++) {
+		u32 len = 1u + (i % 256u);
+		ret = axon_do_vadd(adev, len);
+		if (ret) {
+			dev_err(&pdev->dev, "stress failed iter=%u len=%u\n", i, len);
+			return ret;
+		}
+	}
+	dev_info(&pdev->dev, "AXON selftests OK (1 smoke + 100 stress VADD)\n");
+	return 0;
 }
 
 static int axon_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -232,7 +246,7 @@ static int axon_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 
-	ret = axon_run_vadd(adev);
+	ret = axon_run_selftests(adev);
 	if (ret) {
 		axon_teardown_irqs(adev);
 		return ret;
