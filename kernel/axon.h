@@ -1,25 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/*
- * AXON - internal driver definitions.
- *
- * Teaching note: keep a small private header for device state and register
- * definitions shared across driver compilation units. UAPI (user-visible ABI)
- * will live separately under include/uapi/ in later phases.
- */
 #ifndef AXON_H
 #define AXON_H
 
 #include <linux/pci.h>
-#include <linux/cdev.h>
-#include <linux/mutex.h>
+#include <linux/wait.h>
+#include <linux/io.h>
 
 #define AXON_DRV_NAME "axon"
-
-/* PCI identity - must match spec/axon-hw-interface.md and QEMU device. */
 #define AXON_VENDOR_ID 0x1AAD
 #define AXON_DEVICE_ID 0xA001
 
-/* BAR0 register offsets */
 #define AXON_REG_ID          0x000
 #define AXON_REG_VERSION     0x004
 #define AXON_REG_CAP         0x008
@@ -39,23 +29,19 @@
 #define AXON_REG_COMPLETION  0x040
 #define AXON_REG_ERR_DETAIL  0x044
 
-#define AXON_MAGIC   0x41584F4E /* "AXON" little-endian in register */
+#define AXON_MAGIC   0x41584F4E
 
-/* STATUS bits */
 #define AXON_STATUS_BUSY BIT(0)
 #define AXON_STATUS_DONE BIT(1)
 #define AXON_STATUS_ERR  BIT(2)
 
-/* CMD_CTRL bits */
 #define AXON_CMD_START       BIT(0)
 #define AXON_CMD_ABORT       BIT(1)
 #define AXON_CMD_IRQ_ON_DONE BIT(2)
 
-/* IRQ bits */
 #define AXON_IRQ_DONE  BIT(0)
 #define AXON_IRQ_ERR   BIT(1)
 
-/* Opcodes */
 #define AXON_OP_COPY   0
 #define AXON_OP_VADD   1
 #define AXON_OP_DOT    2
@@ -65,6 +51,12 @@ struct axon_dev {
 	struct pci_dev *pdev;
 	void __iomem *bar0;
 	resource_size_t bar0_len;
+	int irq;
+	wait_queue_head_t wq;
+	bool cmd_done;
+	bool cmd_err;
+	u32 last_irq_status;
+	u32 irq_count;
 };
 
 static inline u32 axon_read32(struct axon_dev *adev, u32 off)
